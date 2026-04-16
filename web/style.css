@@ -1,0 +1,178 @@
+@import url("https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600&display=swap");
+
+:root {
+  --bg: #111111;
+  --bg-elevated: #1a1a1a;
+  --text: #f2f2f2;
+  --muted: #909090;
+  --accent: #8fd8b0;
+  --edge: rgba(255, 255, 255, 0.1);
+  --ease-lens: cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  background: radial-gradient(
+    circle at 12% 8%,
+    #1a1a1a 0%,
+    var(--bg) 42%,
+    #0a0a0a 100%
+  );
+  color: var(--text);
+  font-family: "Manrope", "Avenir Next", "Segoe UI", sans-serif;
+  overflow: hidden;
+}
+
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  background-image:
+    linear-gradient(rgba(255, 255, 255, 0.02) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.02) 1px, transparent 1px);
+  background-size: 44px 44px;
+  pointer-events: none;
+}
+
+#app-root {
+  position: relative;
+  z-index: 2;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 28px;
+  width: min(1040px, calc(100vw - 48px));
+  height: min(640px, calc(100vh - 64px));
+  margin: 32px auto;
+}
+
+.task-layer {
+  position: relative;
+  padding: 28px;
+  border-radius: 20px;
+  border: 1px solid var(--edge);
+  background: linear-gradient(
+    160deg,
+    rgba(34, 34, 34, 0.9),
+    rgba(19, 19, 19, 0.85)
+  );
+  box-shadow: 0 20px 64px rgba(0, 0, 0, 0.45);
+  transition:
+    transform 420ms var(--ease-lens),
+    opacity 420ms var(--ease-lens),
+    filter 420ms var(--ease-lens);
+  transform-origin: center center;
+  -webkit-backdrop-filter: blur(2px);
+  backdrop-filter: blur(2px);
+}
+
+.layer-title {
+  margin: 0 0 18px;
+  font-size: 0.86rem;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.task-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.task-item {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text);
+  transition:
+    background 240ms var(--ease-lens),
+    border-color 240ms var(--ease-lens),
+    color 240ms var(--ease-lens);
+  border: 1px solid transparent;
+}
+
+.task-item.is-selected {
+  border-color: rgba(143, 216, 176, 0.4);
+  background: rgba(143, 216, 176, 0.08);
+  color: #dff7ea;
+}
+
+.task-item.empty {
+  color: #666;
+  font-style: italic;
+  border-color: rgba(255, 255, 255, 0.05);
+}
+
+.focused-layer {
+  transform: scale(1);
+  opacity: 1;
+  filter: blur(0px);
+  z-index: 10;
+}
+
+.blurred-layer {
+  transform: scale(0.8);
+  opacity: 0.2;
+  filter: blur(5px);
+  z-index: 1;
+}
+
+#input-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(10, 10, 10, 0.22);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  transition:
+    opacity 280ms var(--ease-lens),
+    visibility 280ms var(--ease-lens);
+}
+
+#input-overlay.hidden {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+#task-input {
+  width: min(680px, calc(100vw - 56px));
+  padding: 16px 18px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 14px;
+  background: rgba(16, 16, 16, 0.55);
+  color: var(--text);
+  font:
+    500 1rem/1.4 "Manrope",
+    "Avenir Next",
+    "Segoe UI",
+    sans-serif;
+  outline: none;
+  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.35);
+}
+
+#task-input::placeholder {
+  color: #838383;
+}
+
+@media (max-width: 800px) {
+  #app-root {
+    grid-template-columns: 1fr;
+    width: min(780px, calc(100vw - 28px));
+    margin: 14px auto;
+    height: calc(100vh - 28px);
+  }
+}
