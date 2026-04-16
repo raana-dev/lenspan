@@ -1,348 +1,283 @@
 // ==========================================
-// MockAPI for pywebview bridge
+// MockAPI for testing constraints
 // ==========================================
 const MockAPI = {
-    addTask: (task) => console.log('[MockAPI] Task added:', task),
-    completeTask: (taskId) => console.log('[MockAPI] Task completed:', taskId)
+  tasks: [],
+  generateTests: function () {
+    const now = Date.now();
+    this.tasks.push({
+      id: 1,
+      text: "Expiring soon",
+      target_time: now + 5000,
+      completed: false,
+      hue: 0,
+    });
+    this.tasks.push({
+      id: 2,
+      text: "End of day",
+      target_time: now + 23 * 3600000 + 59 * 60000,
+      completed: false,
+      hue: 137.5,
+    });
+    this.tasks.push({
+      id: 3,
+      text: "Long term task",
+      target_time: now + 48 * 3600000,
+      completed: false,
+      hue: 275,
+    });
+  },
 };
-window.pywebview = { api: MockAPI };
+MockAPI.generateTests();
 
 // ==========================================
 // Chrono-Ripple Engine State & Constants
 // ==========================================
-let tasks = [];
-let system_current_time = Date.now();
-let current_focus_time = system_current_time;
+let tasks = [...MockAPI.tasks];
+let current_focus_time = Date.now();
+let last_interaction_time = Date.now();
 
-// Constants mapping Time to Space
-const MS_PER_DAY = 24 * 60 * 60 * 1000;
-const R_MIN = 60; 
-const SCALE_FACTOR = 160 / Math.pow(MS_PER_DAY, 0.6); 
-const SPIRAL_ANGLE_OFFSET = 137.5 * (Math.PI / 180);
-
-// Visual Falloff Constants
-const FADE_THRESHOLD = 3 * MS_PER_DAY;  
-const BLUR_THRESHOLD = 7 * MS_PER_DAY;  
-const SCALE_THRESHOLD = 14 * MS_PER_DAY;
+let current_hue = 0;
 
 // DOM Elements
-const universe = document.getElementById('universe');
-const hud = document.getElementById('hud');
-const clockEl = hud.querySelector('.clock');
-const focusEl = hud.querySelector('.focus-delta');
-const inputContainer = document.getElementById('input-container');
-const taskNameInput = document.getElementById('task-name');
-const taskDdlInput = document.getElementById('task-ddl');
-const menuBtn = document.getElementById('menu-btn');
-const dashboard = document.getElementById('dashboard');
-const dashboardList = document.getElementById('dashboard-list');
+const universe = document.getElementById("universe");
+const hud = document.getElementById("hud");
+const clockEl = hud.querySelector(".clock");
+const focusEl = hud.querySelector(".focus-delta");
+const menuBtn = document.getElementById("menu-btn");
+const dashboard = document.getElementById("dashboard");
+const dashboardList = document.getElementById("dashboard-list");
 
-let hudTimeout;
-let focusTweenId = null;
-let currentInputStep = 1;
+// Overlay Elements
+const overlay = document.getElementById("overlay");
+const colorBlob = document.getElementById("color-blob");
+const taskNameInput = document.getElementById("task-name");
+const shortTermInputs = document.getElementById("short-term-inputs");
+const longTermInputs = document.getElementById("long-term-inputs");
+const inputContainer = document.getElementById("input-container");
+
+// State
+let inputState = 0; // 0: hidden, 1: name, 2: short-term, 3: long-term
 
 // ==========================================
-// Initialization & Render Loop
+// Math & Rendering
 // ==========================================
-function init() {
-    const now = Date.now();
-    tasks = Array.from({ length: 15 }, (_, i) => {
-        const offset = -1 * (60 * 60 * 1000) + (Math.random() * (14 * MS_PER_DAY + (60 * 60 * 1000)));
-        return {
-            id: i,
-            text: `Protocol Objective ${i + 1}`,
-            target_time: now + offset,
-            completed: false
-        };
-    });
-    
-    calculateAnglesAndNodes();
-    updateDashboard();
-    
-    // Live Clock
-    setInterval(updateClock, 1000);
-    updateClock();
-    
-    requestAnimationFrame(animationLoop);
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+const MS_24H = MS_PER_DAY;
+
+function getRadius(deltaMs) {
+  if (deltaMs < 0) return 0;
+  // Logarithmic mapping avoiding 0
+  return Math.pow(deltaMs / 60000, 0.6) * 2;
 }
 
-function updateClock() {
-    const d = new Date();
-    const t = [d.getHours(), d.getMinutes(), d.getSeconds()]
-        .map(x => x.toString().padStart(2, '0')).join(':');
-    clockEl.textContent = t;
-}
+function updateObjects() {
+  const now = Date.now();
+  const systemFocus = current_focus_time;
 
-function calculateAnglesAndNodes() {
-    tasks.sort((a, b) => a.target_time - b.target_time);
-    
-    tasks.forEach((task, index) => {
-        task.angle = index * SPIRAL_ANGLE_OFFSET;
-        if (!task.el) {
-            const el = document.createElement('div');
-            el.className = 'task';
-            el.textContent = task.text;
-            el.id = `task-${task.id}`;
-            
-            // Interaction: Click to focus
-            el.addEventListener('click', () => {
-                tweenFocusTo(task.target_time);
-            });
-            
-            universe.appendChild(el);
-            task.el = el;
-        }
-    });
-}
+  tasks.forEach((task, i) => {
+    if (!task.el) {
+      createTaskElement(task);
+    }
 
-function updateDashboard() {
-    dashboardList.innerHTML = '';
-    const activeTasks = tasks.filter(t => !t.completed).sort((a,b) => a.target_time - b.target_time);
-    
-    activeTasks.forEach(task => {
-        const li = document.createElement('li');
-        const diff = task.target_time - Date.now();
-        const days = (diff / MS_PER_DAY).toFixed(1);
-        const timeStr = diff < 0 ? 'Past' : `+${days}d`;
-        
-        li.innerHTML = `<span>${task.text} <span class="dl-time">${timeStr}</span></span>`;
-        li.style.cursor = "pointer";
-        li.addEventListener('click', () => {
-            dashboard.classList.remove('open');
-            tweenFocusTo(task.target_time);
-        });
-        dashboardList.appendChild(li);
-    });
-}
+    if (task.completed || task.dead) return;
 
-function showHUD() {
-    const diff = current_focus_time - system_current_time;
-    if (Math.abs(diff) < 1000) {
-        focusEl.textContent = "Focus: Now";
+    const delta = task.target_time - systemFocus;
+
+    // Death state machine
+    if (delta < 0) {
+      handleDeath(task, now);
+      return;
+    }
+
+    const r = getRadius(delta);
+    const angle = i * 137.5 * (Math.PI / 180);
+
+    const x = Math.cos(angle) * r;
+    const y = Math.sin(angle) * r;
+
+    task.el.style.transform = `translate(${x}px, ${y}px)`;
+
+    // LOD computation
+    if (delta <= MS_24H) {
+      // Core Layer
+      task.blobEl.style.opacity = "0";
+      task.textEl.style.opacity = "1";
     } else {
-        const days = diff / MS_PER_DAY;
-        focusEl.textContent = `Focus: ${days > 0 ? '+' : ''}${days.toFixed(2)} Days`;
+      // Mid/Peripheral Layer
+      task.blobEl.style.opacity = "1";
+      task.textEl.style.opacity = "0";
     }
-    
-    hud.className = 'show-focus';
-    
-    clearTimeout(hudTimeout);
-    hudTimeout = setTimeout(() => {
-        hud.className = 'show-clock';
-    }, 1500);
+  });
 }
 
-function render() {
-    tasks.forEach(task => {
-        if (task.completed) return;
-        
-        const timeDelta = task.target_time - system_current_time;
-        // 1. Non-linear space mapping
-        const absDelta = Math.abs(timeDelta);
-        const distanceFromCenter = R_MIN + SCALE_FACTOR * Math.pow(absDelta, 0.6);
-        
-        const sign = timeDelta >= 0 ? 1 : -1;
-        const x = Math.cos(task.angle) * distanceFromCenter * sign;
-        const y = Math.sin(task.angle) * distanceFromCenter * sign;
-        
-        // 2. Visual Falloff Math relative to Focus Plane
-        const focusDelta = Math.abs(task.target_time - current_focus_time);
-        
-        const opacity = Math.max(0.05, 1 - (focusDelta / FADE_THRESHOLD));
-        const blurNum = Math.min(10, (focusDelta / BLUR_THRESHOLD) * 10);
-        const blur = blurNum + 'px';
-        const scale = Math.max(0.7, 1 - (focusDelta / SCALE_THRESHOLD));
-        
-        // 3. Apply style properties with 2.5D visual effects
-        task.el.style.transform = `translate(${x}px, ${y}px) translate(-50%, -50%) scale(${scale})`;
-        task.el.style.opacity = opacity;
-        task.el.style.filter = `blur(${blur})`;
-        
-        if (focusDelta < (3 * 60 * 60 * 1000)) { 
-            task.el.style.zIndex = 10;
-        } else {
-            task.el.style.zIndex = 1;
-        }
+function createTaskElement(task) {
+  const el = document.createElement("div");
+  el.className = "task";
+
+  const blob = document.createElement("div");
+  blob.className = "task-blob";
+  blob.style.background = `hsl(${task.hue}, 40%, 50%)`;
+
+  const text = document.createElement("div");
+  text.className = "task-text";
+  text.textContent = task.text;
+
+  el.appendChild(blob);
+  el.appendChild(text);
+  universe.appendChild(el);
+
+  task.el = el;
+  task.blobEl = blob;
+  task.textEl = text;
+}
+
+function handleDeath(task, nowMs) {
+  task.dead = true;
+  task.el.classList.add("annihilating");
+
+  // Simplistic annihilation handling
+  if (!task.completed) {
+    task.el.style.transform = `scale(5)`;
+    setTimeout(() => {
+      task.el.remove();
+    }, 1000); // 1s rapid kill for simplification
+  } else {
+    // Dashboard kill
+    task.el.style.transform = `scale(2)`;
+    setTimeout(() => {
+      task.el.remove();
+    }, 1000);
+  }
+}
+
+function updateHUD() {
+  const now = new Date();
+  clockEl.textContent = [now.getHours(), now.getMinutes(), now.getSeconds()]
+    .map((v) => v.toString().padStart(2, "0"))
+    .join(":");
+
+  const delta = current_focus_time - Date.now();
+  if (Math.abs(delta) > 1000) {
+    hud.classList.remove("show-clock");
+    hud.classList.add("show-focus");
+    const h = Math.floor(delta / 3600000);
+    focusEl.textContent = `Focus: ${h >= 0 ? "+" : ""}${h}h`;
+  } else {
+    hud.classList.add("show-clock");
+    hud.classList.remove("show-focus");
+  }
+}
+
+let snapBackTween = null;
+function animationLoop() {
+  const now = Date.now();
+
+  // Idle check for snapback
+  if (now - last_interaction_time > 10000) {
+    if (Math.abs(current_focus_time - now) > 1000) {
+      current_focus_time += (now - current_focus_time) * 0.05;
+    }
+  }
+
+  updateObjects();
+  updateHUD();
+
+  requestAnimationFrame(animationLoop);
+}
+
+// ==========================================
+// Inputs & Interactions
+// ==========================================
+document.addEventListener(
+  "mousemove",
+  () => (last_interaction_time = Date.now()),
+);
+document.addEventListener("click", () => (last_interaction_time = Date.now()));
+document.addEventListener("wheel", (e) => {
+  last_interaction_time = Date.now();
+  current_focus_time += Math.sign(e.deltaY) * 30 * 60000; // 30 mins
+});
+
+// Tab State Machine
+document.addEventListener("keydown", (e) => {
+  last_interaction_time = Date.now();
+
+  if (e.key === "Tab") {
+    e.preventDefault();
+    if (inputState === 0) {
+      inputState = 1;
+      overlay.classList.remove("hidden");
+      taskNameInput.focus();
+      current_hue = (current_hue + 137.5) % 360;
+      colorBlob.style.background = `hsl(${current_hue}, 40%, 50%)`;
+      taskNameInput.classList.remove("hidden");
+      shortTermInputs.classList.add("hidden");
+      longTermInputs.classList.add("hidden");
+    } else if (inputState === 1) {
+      inputState = 2;
+      taskNameInput.classList.add("hidden");
+      shortTermInputs.classList.remove("hidden");
+      document.getElementById("task-hh").focus();
+    } else if (inputState === 2) {
+      inputState = 3;
+      shortTermInputs.classList.add("hidden");
+      longTermInputs.classList.remove("hidden");
+      document.getElementById("task-date").focus();
+    }
+  } else if (e.key === "Enter" && inputState > 0) {
+    // Save
+    let target = Date.now();
+    if (inputState === 2) {
+      const h = parseInt(document.getElementById("task-hh").value || 0);
+      const m = parseInt(document.getElementById("task-mm").value || 0);
+      target += h * 3600000 + m * 60000;
+    } else if (inputState === 3) {
+      const d = document.getElementById("task-date").valueAsDate;
+      if (d) target = d.getTime();
+    }
+
+    tasks.push({
+      id: Date.now(),
+      text: taskNameInput.value || "Untitled Task",
+      target_time: target,
+      completed: false,
+      hue: current_hue,
+    });
+
+    inputState = 0;
+    overlay.classList.add("hidden");
+    renderDashboard();
+  }
+});
+
+menuBtn.addEventListener("click", () => {
+  dashboard.classList.toggle("open");
+});
+
+function renderDashboard() {
+  dashboardList.innerHTML = "";
+  tasks
+    .sort((a, b) => a.target_time - b.target_time)
+    .forEach((task) => {
+      if (task.completed || task.dead) return;
+      const li = document.createElement("li");
+      li.textContent = task.text;
+
+      const btn = document.createElement("button");
+      btn.textContent = "✕";
+      btn.className = "dashboard-btn-kill";
+      btn.onclick = () => {
+        task.completed = true;
+        handleDeath(task, Date.now());
+        renderDashboard();
+      };
+
+      li.appendChild(btn);
+      dashboardList.appendChild(li);
     });
 }
 
-function animationLoop() {
-    system_current_time = Date.now();
-    render();
-    requestAnimationFrame(animationLoop);
-}
-
-function tweenFocusTo(targetTime) {
-    if (focusTweenId) cancelAnimationFrame(focusTweenId);
-    
-    const animate = () => {
-        const diff = targetTime - current_focus_time;
-        if (Math.abs(diff) < 1000) {
-            current_focus_time = targetTime;
-            showHUD();
-            return;
-        }
-        current_focus_time += diff * 0.1; // Simple lerp
-        showHUD();
-        focusTweenId = requestAnimationFrame(animate);
-    };
-    animate();
-}
-
-// ==========================================
-// Interactions
-// ==========================================
-menuBtn.addEventListener('click', () => {
-    dashboard.classList.toggle('open');
-});
-
-menuBtn.addEventListener('mouseenter', () => {
-    dashboard.classList.add('open');
-});
-
-document.addEventListener('click', (e) => {
-    if (!dashboard.contains(e.target) && e.target !== menuBtn) {
-        dashboard.classList.remove('open');
-    }
-});
-
-// Trackpad/Wheel to scrub time
-window.addEventListener('wheel', (e) => {
-    if (!inputContainer.classList.contains('hidden')) return;
-    if (focusTweenId) cancelAnimationFrame(focusTweenId);
-    
-    const deltaMs = e.deltaY * MS_PER_DAY * 0.002; 
-    current_focus_time += deltaMs;
-    
-    showHUD();
-});
-
-// Simple DDL String Parser
-function parseDDL(str) {
-    str = str.toLowerCase().trim();
-    if (!str) return current_focus_time;
-    if (str === 'tomorrow') return Date.now() + MS_PER_DAY;
-    if (str.startsWith('+') && str.endsWith('d')) {
-        const d = parseFloat(str.replace('+', '').replace('d', ''));
-        if (!isNaN(d)) return Date.now() + d * MS_PER_DAY;
-    }
-    const d = new Date(str).getTime();
-    if (!isNaN(d)) return d;
-    
-    return current_focus_time;
-}
-
-function resetInput() {
-    inputContainer.classList.add('hidden');
-    taskNameInput.classList.remove('hidden');
-    taskDdlInput.classList.add('hidden');
-    taskNameInput.value = '';
-    taskDdlInput.value = '';
-    taskNameInput.blur();
-    taskDdlInput.blur();
-    currentInputStep = 1;
-}
-
-// Keyboard Mapping
-window.addEventListener('keydown', (e) => {
-    // --- ADD TASK OVERLAY ACTIVE ---
-    if (!inputContainer.classList.contains('hidden')) {
-        if (e.key === 'Escape') {
-            resetInput();
-        } 
-        else if (e.key === 'Tab') {
-            e.preventDefault();
-            if (currentInputStep === 1) {
-                if (taskNameInput.value.trim() === '') return;
-                currentInputStep = 2;
-                taskNameInput.classList.add('hidden');
-                taskDdlInput.classList.remove('hidden');
-                taskDdlInput.focus();
-            }
-        }
-        else if (e.key === 'Enter') {
-            if (currentInputStep === 1 && taskNameInput.value.trim() !== '') {
-                // Treat Enter as Next if DDL is missing, or user can push Tab
-                e.preventDefault();
-                currentInputStep = 2;
-                taskNameInput.classList.add('hidden');
-                taskDdlInput.classList.remove('hidden');
-                taskDdlInput.focus();
-            } 
-            else if (currentInputStep === 2) {
-                const newTask = {
-                    id: Date.now(),
-                    text: taskNameInput.value.trim(),
-                    target_time: parseDDL(taskDdlInput.value),
-                    completed: false
-                };
-                
-                tasks.push(newTask);
-                calculateAnglesAndNodes();
-                updateDashboard();
-                
-                window.pywebview.api.addTask({
-                    id: newTask.id,
-                    text: newTask.text,
-                    target_time: newTask.target_time
-                });
-                resetInput();
-            }
-        }
-        return;
-    }
-
-    // --- IDLE MODE ---
-    const activeTasks = tasks.filter(t => !t.completed);
-    
-    if (e.key === 'Escape') {
-        if (focusTweenId) cancelAnimationFrame(focusTweenId);
-        current_focus_time = system_current_time;
-        showHUD();
-    } 
-    else if (e.key === 'Tab') {
-        e.preventDefault();
-        inputContainer.classList.remove('hidden');
-        taskNameInput.focus();
-    } 
-    else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
-        if (activeTasks.length === 0) return;
-        
-        let targetTask = null;
-        if (e.key === 'ArrowDown') {
-            targetTask = activeTasks.find(t => t.target_time > current_focus_time + 60000);
-            if (!targetTask) targetTask = activeTasks[activeTasks.length - 1]; 
-        } else if (e.key === 'ArrowUp') {
-            const reversed = activeTasks.slice().reverse();
-            targetTask = reversed.find(t => t.target_time < current_focus_time - 60000);
-            if (!targetTask) targetTask = activeTasks[0]; 
-        }
-        
-        if (targetTask) {
-            tweenFocusTo(targetTask.target_time);
-        }
-    } 
-    else if (e.key === 'Enter') {
-        if (activeTasks.length === 0) return;
-        let minDelta = Infinity;
-        let focusedTask = null;
-        
-        activeTasks.forEach(t => {
-            const delta = Math.abs(t.target_time - current_focus_time);
-            if (delta < minDelta) {
-                minDelta = delta;
-                focusedTask = t;
-            }
-        });
-        
-        if (focusedTask && minDelta <= 2 * 60 * 60 * 1000) { 
-            focusedTask.completed = true;
-            focusedTask.el.classList.add('completed');
-            updateDashboard();
-            window.pywebview.api.completeTask(focusedTask.id);
-        }
-    }
-});
-
-// Boot the renderer
-init();
+// Init
+renderDashboard();
+requestAnimationFrame(animationLoop);

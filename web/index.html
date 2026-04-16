@@ -1,30 +1,50 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>lenspan</title>
-    <link rel="stylesheet" href="style.css">
-</head>
-<body>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
     <div id="menu-btn">&equiv;</div>
     <aside id="dashboard">
-        <h2>Chronology</h2>
-        <ul id="dashboard-list"></ul>
+      <h2>Chronology</h2>
+      <ul id="dashboard-list"></ul>
     </aside>
 
     <div id="universe"></div>
-    
+
     <div id="hud" class="show-clock">
-        <span class="clock"></span>
-        <span class="focus-delta"></span>
+      <span class="clock"></span>
+      <span class="focus-delta"></span>
     </div>
-    
-    <div id="input-container" class="hidden">
-        <input type="text" id="task-name" placeholder="Capture a node in time..." autocomplete="off">
-        <input type="text" id="task-ddl" class="hidden" placeholder="DDL (e.g. +2d, tomorrow, 2026-04-18)" autocomplete="off">
+
+    <div id="overlay" class="hidden">
+      <div id="color-blob"></div>
+      <div id="input-container">
+        <input
+          type="text"
+          id="task-name"
+          placeholder="Capture a node in time..."
+          autocomplete="off"
+        />
+        <div id="short-term-inputs" class="hidden">
+          <input type="number" id="task-hh" placeholder="HH" min="0" max="23" />
+          <input type="number" id="task-mm" placeholder="MM" min="0" max="59" />
+        </div>
+        <div id="long-term-inputs" class="hidden">
+          <input
+            type="date"
+            id="task-date"
+            aria-label="Task target date"
+            title="Task target date"
+          />
+          <label><input type="checkbox" id="task-multiday" /> Multi-day</label>
+        </div>
+      </div>
     </div>
 
     <script src="app.js"></script>
-</body>
+  </body>
 </html>
