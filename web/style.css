@@ -225,3 +225,5 @@ body {
 .hidden {
   display: none !important;
 }
+
+.task.long-term .task-blob { filter: blur(0px) !important; border-radius: 4px !important; transition: transform 0.5s cubic-bezier(0.4, 0, 0.2, 1), opacity 0.5s ease; }

@@ -29,6 +29,7 @@
           placeholder="Capture a node in time..."
           autocomplete="off"
         />
+        <input type="color" id="task-color" value="#888888" title="Theme Color" />
         <div id="short-term-inputs" class="hidden">
           <input type="number" id="task-hh" placeholder="HH" min="0" max="23" />
           <input type="number" id="task-mm" placeholder="MM" min="0" max="59" />
@@ -40,6 +41,7 @@
             aria-label="Task target date"
             title="Task target date"
           />
+          <input type="time" id="task-time" aria-label="Task time" />
           <label><input type="checkbox" id="task-multiday" /> Multi-day</label>
         </div>
       </div>

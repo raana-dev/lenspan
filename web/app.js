@@ -99,14 +99,33 @@ function updateObjects() {
     task.el.style.transform = `translate(${x}px, ${y}px)`;
 
     // LOD computation
-    if (delta <= MS_24H) {
-      // Core Layer
-      task.blobEl.style.opacity = "0";
-      task.textEl.style.opacity = "1";
-    } else {
-      // Mid/Peripheral Layer
+    const daysLeft = delta / MS_24H;
+    if (daysLeft > 7) {
+      // Long-term independent render
+      // Pure color block, no text
       task.blobEl.style.opacity = "1";
       task.textEl.style.opacity = "0";
+      task.el.classList.add("long-term");
+
+      // Scale proportional/inversely to distance
+      const baseScale = Math.max(0.1, 30 / daysLeft);
+      task.blobEl.style.transform = `scale(${baseScale})`;
+      if (task.themeColor) task.blobEl.style.background = task.themeColor;
+    } else {
+      task.el.classList.remove("long-term");
+      task.blobEl.style.transform = "scale(1)";
+      if (task.themeColor) task.blobEl.style.background = task.themeColor;
+      else task.blobEl.style.background = `hsl(${task.hue}, 40%, 50%)`;
+
+      if (delta <= MS_24H) {
+        // Core Layer
+        task.blobEl.style.opacity = "0";
+        task.textEl.style.opacity = "1";
+      } else {
+        // Mid/Peripheral Layer
+        task.blobEl.style.opacity = "1";
+        task.textEl.style.opacity = "0";
+      }
     }
   });
 }
@@ -136,19 +155,9 @@ function handleDeath(task, nowMs) {
   task.dead = true;
   task.el.classList.add("annihilating");
 
-  // Simplistic annihilation handling
-  if (!task.completed) {
-    task.el.style.transform = `scale(5)`;
-    setTimeout(() => {
-      task.el.remove();
-    }, 1000); // 1s rapid kill for simplification
-  } else {
-    // Dashboard kill
-    task.el.style.transform = `scale(2)`;
-    setTimeout(() => {
-      task.el.remove();
-    }, 1000);
-  }
+  setTimeout(() => {
+    task.el.remove();
+  }, 800); // 800ms elegant kill
 }
 
 function updateHUD() {
@@ -196,7 +205,15 @@ document.addEventListener(
 document.addEventListener("click", () => (last_interaction_time = Date.now()));
 document.addEventListener("wheel", (e) => {
   last_interaction_time = Date.now();
-  current_focus_time += Math.sign(e.deltaY) * 30 * 60000; // 30 mins
+  const msDelta = Math.abs(current_focus_time - Date.now());
+  let stepMs = 0.5 * 3600000;
+  const hours = msDelta / 3600000;
+  if (hours < 12) stepMs = 0.5 * 3600000;
+  else if (hours < 24) stepMs = 1 * 3600000;
+  else if (hours < 48) stepMs = 4 * 3600000;
+  else if (hours <= 7 * 24) stepMs = 24 * 3600000;
+  else stepMs = 48 * 3600000;
+  current_focus_time += Math.sign(e.deltaY) * stepMs;
 });
 
 // Tab State Machine
@@ -234,14 +251,22 @@ document.addEventListener("keydown", (e) => {
       target += h * 3600000 + m * 60000;
     } else if (inputState === 3) {
       const d = document.getElementById("task-date").valueAsDate;
-      if (d) target = d.getTime();
+      const t = document.getElementById("task-time").value || "00:00";
+      if (d) {
+        const [hours, minutes] = t.split(":").map(Number);
+        d.setHours(hours, minutes);
+        target = d.getTime();
+      }
     }
+
+    const themeColor = document.getElementById("task-color").value || "#888888";
 
     tasks.push({
       id: Date.now(),
       text: taskNameInput.value || "Untitled Task",
       target_time: target,
       completed: false,
+      themeColor: themeColor,
       hue: current_hue,
     });
 
@@ -262,10 +287,31 @@ function renderDashboard() {
     .forEach((task) => {
       if (task.completed || task.dead) return;
       const li = document.createElement("li");
-      li.textContent = task.text;
+
+      const delta = task.target_time - Date.now();
+      const days = delta / (24 * 3600000);
+      
+      if (days <= 1) li.className = "db-tier-1";
+      else if (days <= 3) li.className = "db-tier-2";
+      else if (days <= 7) li.className = "db-tier-3";
+      else li.className = "db-long-term";
+
+      if (task.themeColor) {
+        li.style.borderLeftColor = task.themeColor;
+      }
+
+      const textSpan = document.createElement("span");
+      textSpan.textContent = task.text;
+      li.appendChild(textSpan);
+
+      const dateSpan = document.createElement("span");
+      dateSpan.className = "db-date-hover";
+      const d = new Date(task.target_time);
+      dateSpan.textContent = d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+      li.appendChild(dateSpan);
 
       const btn = document.createElement("button");
-      btn.textContent = "✕";
+      btn.innerHTML = "&times;";
       btn.className = "dashboard-btn-kill";
       btn.onclick = () => {
         task.completed = true;
