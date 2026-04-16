@@ -1,28 +1,30 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>lenspan</title>
-    <link rel="stylesheet" href="style.css" />
-  </head>
-  <body>
-    <!-- The central spatial origin -->
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <div id="menu-btn">&equiv;</div>
+    <aside id="dashboard">
+        <h2>Chronology</h2>
+        <ul id="dashboard-list"></ul>
+    </aside>
+
     <div id="universe"></div>
-
-    <!-- Subtle Heads Up Display -->
-    <div id="hud">Focus: Now</div>
-
-    <!-- Minimalist input backdrop overlay -->
+    
+    <div id="hud" class="show-clock">
+        <span class="clock"></span>
+        <span class="focus-delta"></span>
+    </div>
+    
     <div id="input-container" class="hidden">
-      <input
-        type="text"
-        id="task-input"
-        placeholder="Capture a node in time..."
-        autocomplete="off"
-      />
+        <input type="text" id="task-name" placeholder="Capture a node in time..." autocomplete="off">
+        <input type="text" id="task-ddl" class="hidden" placeholder="DDL (e.g. +2d, tomorrow, 2026-04-18)" autocomplete="off">
     </div>
 
     <script src="app.js"></script>
-  </body>
+</body>
 </html>
