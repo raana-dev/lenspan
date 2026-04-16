@@ -7,31 +7,18 @@
     <link rel="stylesheet" href="style.css" />
   </head>
   <body>
-    <main id="app-root" aria-label="lenspan task layers">
-      <div id="long-term-container" class="task-layer blurred-layer">
-        <h1 class="layer-title">Long-term</h1>
-        <ul
-          id="long-term-list"
-          class="task-list"
-          aria-label="Long-term tasks"
-        ></ul>
-      </div>
+    <!-- The central spatial origin -->
+    <div id="universe"></div>
 
-      <div id="short-term-container" class="task-layer focused-layer">
-        <h1 class="layer-title">Short-term</h1>
-        <ul
-          id="short-term-list"
-          class="task-list"
-          aria-label="Short-term tasks"
-        ></ul>
-      </div>
-    </main>
+    <!-- Subtle Heads Up Display -->
+    <div id="hud">Focus: Now</div>
 
-    <div id="input-overlay" class="hidden" aria-hidden="true">
+    <!-- Minimalist input backdrop overlay -->
+    <div id="input-container" class="hidden">
       <input
         type="text"
         id="task-input"
-        placeholder="Capture a task..."
+        placeholder="Capture a node in time..."
         autocomplete="off"
       />
     </div>
