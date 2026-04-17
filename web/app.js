@@ -74,25 +74,184 @@ const universeLong = document.getElementById("universe-long");
 const overlay = document.getElementById("overlay");
 const colorBlob = document.getElementById("color-blob");
 const taskNameInput = document.getElementById("task-name");
+const taskColorInput = document.getElementById("task-color");
+const shortTimeInput = document.getElementById("task-short-time");
+const taskDateInput = document.getElementById("task-date");
 const shortTermInputs = document.getElementById("short-term-inputs");
 const longTermInputs = document.getElementById("long-term-inputs");
 const inputContainer = document.getElementById("input-container");
 
 // State
-let inputState = 0; // 0: hidden, 1: name, 2: short-term, 3: long-term
+const CreationState = Object.freeze({
+  IDLE: "IDLE",
+  INPUT_NAME: "INPUT_NAME",
+  INPUT_TIME: "INPUT_TIME",
+  DONE: "DONE",
+});
+
+const TimeInputMode = Object.freeze({
+  SHORT: "SHORT",
+  LONG: "LONG",
+});
+
+let creationState = CreationState.IDLE;
+let timeInputMode = TimeInputMode.SHORT;
+let shortTimeInteracted = false;
 let lastFrameTime = Date.now();
 let lastDashboardRefresh = 0;
+let lastCountdownRefresh = 0;
+let startupExpirationScanned = false;
+let startupBootTimestamp = performance.now();
 
 // ==========================================
 // Math & Rendering
 // ==========================================
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
+const MS_PER_HOUR = 60 * 60 * 1000;
+const SHORT_TIME_STEP_MIN = 30;
 const MS_24H = MS_PER_DAY;
+const DAY_SCALE_SWITCH_MS = 48 * MS_PER_HOUR;
+const STEP_10D_MS = 10 * MS_PER_DAY;
+const LONG_TERM_DISSOLVE_WINDOW_MS = 30000;
+const LONG_TERM_COLD_START_TRIGGER_MS = MS_PER_DAY;
+const LONG_TERM_MAX_SCALE = 1.1;
 
 function getRadius(deltaMs) {
   if (deltaMs < 0) return 0;
   // Logarithmic mapping avoiding 0
   return Math.pow(deltaMs / 60000, 0.6) * 2;
+}
+
+function toNoonTimestamp(ts) {
+  const d = new Date(ts);
+  d.setHours(12, 0, 0, 0);
+  return d.getTime();
+}
+
+function getStartOfDay(ts) {
+  const d = new Date(ts);
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+}
+
+function getTaskDateWindow(taskDeadline) {
+  const startOfDay = getStartOfDay(taskDeadline);
+  const endOfDay = startOfDay + 23 * MS_PER_HOUR + 59 * 60000 + 30000;
+  const dissolveStart = endOfDay;
+  const dissolveEnd = dissolveStart + LONG_TERM_DISSOLVE_WINDOW_MS;
+  return { startOfDay, endOfDay, dissolveStart, dissolveEnd };
+}
+
+function pad2(value) {
+  return String(value).padStart(2, "0");
+}
+
+function formatTimeHHmm(ts) {
+  const d = new Date(ts);
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+function formatCountdown(deltaMs) {
+  const safe = Math.max(0, deltaMs);
+  const totalSeconds = Math.floor(safe / 1000);
+  const hh = Math.floor(totalSeconds / 3600);
+  const mm = Math.floor((totalSeconds % 3600) / 60);
+  const ss = totalSeconds % 60;
+  return `${pad2(hh)}:${pad2(mm)}:${pad2(ss)}`;
+}
+
+function applyLongTermDissolveProgress(task, progress) {
+  const clamped = Math.max(0, Math.min(1, progress));
+  const scale = LONG_TERM_MAX_SCALE + 0.2 * clamped;
+  task.el.classList.add("long-dissolving");
+  task.blobEl.style.opacity = `${1 - clamped}`;
+  task.blobEl.style.transform = `scale(${scale})`;
+  if (task.el.parentElement !== universeLong) {
+    universeLong.appendChild(task.el);
+  }
+}
+
+function playLongTermDissolve(task) {
+  if (task.longDissolveStarted) return;
+  task.longDissolveStarted = true;
+  task.longDissolveStartAt = Date.now();
+}
+
+function ensureTaskIdentity(task) {
+  if (!task.__runtimeId) {
+    task.__runtimeId = String(task.id ?? `${Date.now()}-${Math.random()}`);
+  }
+  return task.__runtimeId;
+}
+
+function updateLongTermTaskVisual(task, index, nowMs, systemFocus) {
+  const taskDeadline = getTaskDeadline(task);
+  const { startOfDay, endOfDay, dissolveStart, dissolveEnd } =
+    getTaskDateWindow(taskDeadline);
+  const dayProgressRaw = (systemFocus - startOfDay) / (endOfDay - startOfDay);
+  const dayProgress = Math.max(0, Math.min(1, dayProgressRaw));
+
+  task.el.classList.add("long-term");
+  task.textEl.style.opacity = "0";
+  task.textEl.textContent = "";
+  task.textEl.style.pointerEvents = "none";
+  if (task.el.parentElement !== universeLong) {
+    universeLong.appendChild(task.el);
+  }
+
+  const hueSeed =
+    typeof task.hue === "number" ? task.hue : ((index * 137.5) % 360 + 360) % 360;
+  const baseColor = task.themeColor || `hsl(${hueSeed}, 40%, 50%)`;
+  task.blobEl.style.background = baseColor;
+  task.blobEl.style.opacity = "1";
+
+  if (
+    !task.longDissolvePlayed &&
+    nowMs >= startOfDay + LONG_TERM_COLD_START_TRIGGER_MS &&
+    systemFocus >= dissolveEnd
+  ) {
+    playLongTermDissolve(task);
+  } else if (!task.longDissolvePlayed && systemFocus >= dissolveStart && systemFocus < dissolveEnd) {
+    playLongTermDissolve(task);
+  }
+
+  if (task.longDissolveStarted) {
+    const liveProgress = (nowMs - task.longDissolveStartAt) / LONG_TERM_DISSOLVE_WINDOW_MS;
+    if (liveProgress >= 1) {
+      task.dead = true;
+      task.longDissolvePlayed = true;
+      if (task.el) {
+        task.el.remove();
+      }
+      return true;
+    }
+    applyLongTermDissolveProgress(task, liveProgress);
+    return true;
+  }
+
+  task.el.classList.remove("long-dissolving");
+  const angle = index * 137.5 * (Math.PI / 180);
+  const farRadius = 280;
+  const nearRadius = 0;
+  const radius = farRadius - (farRadius - nearRadius) * dayProgress;
+  const x = Math.cos(angle) * radius;
+  const y = Math.sin(angle) * radius;
+  const scale = 0.25 + (LONG_TERM_MAX_SCALE - 0.25) * dayProgress;
+  task.el.style.transform = `translate(${x}px, ${y}px)`;
+  task.blobEl.style.transform = `scale(${scale})`;
+  return true;
+}
+
+function isDayScaleOffset(deltaMs) {
+  return Math.abs(deltaMs) > DAY_SCALE_SWITCH_MS;
+}
+
+function getVisualDelta(taskDeadline, systemFocus) {
+  const rawDelta = taskDeadline - systemFocus;
+  if (!isDayScaleOffset(rawDelta)) return rawDelta;
+  const noonTask = toNoonTimestamp(taskDeadline);
+  const noonFocus = toNoonTimestamp(systemFocus);
+  return noonTask - noonFocus;
 }
 
 // Pure segmented time-travel step function.
@@ -105,6 +264,7 @@ function getTimeStep(currentDelta, wheelDirection) {
   else if (hours < 24) stepMs = 1 * 3600000;
   else if (hours < 48) stepMs = 4 * 3600000;
   else if (hours <= 7 * 24) stepMs = 24 * 3600000;
+  else if (deltaMs > STEP_10D_MS) stepMs = 24 * 3600000;
   else stepMs = 48 * 3600000;
 
   const direction = Math.sign(wheelDirection);
@@ -134,6 +294,255 @@ function formatDeadline(ts) {
   return `${yyyy}-${mm}-${dd}`;
 }
 
+function circularHueDelta(a, b) {
+  const raw = Math.abs(a - b) % 360;
+  return Math.min(raw, 360 - raw);
+}
+
+function generateDistinctHue(previousHue, minDelta = 40) {
+  let nextHue = Math.floor(Math.random() * 360);
+  let attempts = 0;
+  while (attempts < 18 && circularHueDelta(nextHue, previousHue) < minDelta) {
+    nextHue = Math.floor(Math.random() * 360);
+    attempts += 1;
+  }
+  if (circularHueDelta(nextHue, previousHue) < minDelta) {
+    nextHue = (previousHue + minDelta + Math.floor(Math.random() * 120)) % 360;
+  }
+  return nextHue;
+}
+
+function hslToHex(h, s, l) {
+  const saturation = s / 100;
+  const lightness = l / 100;
+  const c = (1 - Math.abs(2 * lightness - 1)) * saturation;
+  const hp = (h % 360) / 60;
+  const x = c * (1 - Math.abs((hp % 2) - 1));
+
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  if (hp >= 0 && hp < 1) [r, g, b] = [c, x, 0];
+  else if (hp < 2) [r, g, b] = [x, c, 0];
+  else if (hp < 3) [r, g, b] = [0, c, x];
+  else if (hp < 4) [r, g, b] = [0, x, c];
+  else if (hp < 5) [r, g, b] = [x, 0, c];
+  else [r, g, b] = [c, 0, x];
+
+  const m = lightness - c / 2;
+  const toHex = (v) =>
+    Math.round((v + m) * 255)
+      .toString(16)
+      .padStart(2, "0");
+  return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+}
+
+function applyCreationHue(hue) {
+  current_hue = ((hue % 360) + 360) % 360;
+  const visualColor = `hsl(${current_hue}, 65%, 55%)`;
+  colorBlob.style.background = visualColor;
+  taskColorInput.value = hslToHex(current_hue, 65, 55);
+}
+
+function generateCreationHue() {
+  // Extension point: replace this with animated hue-ring picker logic later.
+  return generateDistinctHue(current_hue, 40);
+}
+
+function toTwoDigits(value) {
+  return String(value).padStart(2, "0");
+}
+
+function minutesToTimeString(minutes) {
+  const maxMinute = 24 * 60 - SHORT_TIME_STEP_MIN;
+  const safeMinutes = Math.max(0, Math.min(maxMinute, minutes));
+  const hh = Math.floor(safeMinutes / 60);
+  const mm = safeMinutes % 60;
+  return `${toTwoDigits(hh)}:${toTwoDigits(mm)}`;
+}
+
+function timeStringToMinutes(value) {
+  if (!value || !value.includes(":")) return null;
+  const [hhRaw, mmRaw] = value.split(":");
+  const hh = Number(hhRaw);
+  const mm = Number(mmRaw);
+  if (!Number.isFinite(hh) || !Number.isFinite(mm)) return null;
+  return hh * 60 + mm;
+}
+
+function snapMinutes(minutes, stepMinutes = SHORT_TIME_STEP_MIN) {
+  const maxMinute = 24 * 60 - stepMinutes;
+  const clamped = Math.max(0, Math.min(maxMinute, minutes));
+  const snapped = Math.round(clamped / stepMinutes) * stepMinutes;
+  return Math.max(0, Math.min(maxMinute, snapped));
+}
+
+function getDefaultShortTimeValue() {
+  const now = new Date();
+  const total = now.getHours() * 60 + now.getMinutes();
+  const snapped = Math.ceil(total / SHORT_TIME_STEP_MIN) * SHORT_TIME_STEP_MIN;
+  return minutesToTimeString(snapped);
+}
+
+function ensureShortTimeValue() {
+  if (!shortTimeInput.value) {
+    shortTimeInput.value = getDefaultShortTimeValue();
+  }
+}
+
+function setShortTimeMode(showLongTerm) {
+  taskNameInput.classList.add("hidden");
+  if (showLongTerm) {
+    shortTermInputs.classList.add("hidden");
+    longTermInputs.classList.remove("hidden");
+    if (!taskDateInput.value) {
+      const nextDay = new Date(Date.now() + MS_PER_DAY);
+      taskDateInput.value = `${nextDay.getFullYear()}-${toTwoDigits(
+        nextDay.getMonth() + 1,
+      )}-${toTwoDigits(nextDay.getDate())}`;
+    }
+    taskDateInput.focus();
+  } else {
+    shortTermInputs.classList.remove("hidden");
+    longTermInputs.classList.add("hidden");
+    ensureShortTimeValue();
+    shortTimeInput.focus();
+  }
+}
+
+function enterInputNameState() {
+  creationState = CreationState.INPUT_NAME;
+  timeInputMode = TimeInputMode.SHORT;
+  shortTimeInteracted = false;
+  overlay.classList.remove("hidden");
+  taskNameInput.classList.remove("hidden");
+  shortTermInputs.classList.add("hidden");
+  longTermInputs.classList.add("hidden");
+  applyCreationHue(generateCreationHue());
+  taskNameInput.focus();
+}
+
+function enterInputTimeState(mode = TimeInputMode.SHORT) {
+  if (creationState === CreationState.INPUT_NAME) {
+    creationState = CreationState.INPUT_TIME;
+  }
+  if (creationState !== CreationState.INPUT_TIME) return;
+  timeInputMode = mode;
+  setShortTimeMode(mode === TimeInputMode.LONG);
+}
+
+function cancelCreationFlow() {
+  creationState = CreationState.IDLE;
+  timeInputMode = TimeInputMode.SHORT;
+  shortTimeInteracted = false;
+  overlay.classList.add("hidden");
+  taskNameInput.classList.remove("hidden");
+  shortTermInputs.classList.add("hidden");
+  longTermInputs.classList.add("hidden");
+}
+
+function applyShortTimeStep(stepDirection) {
+  ensureShortTimeValue();
+  const currentMinutes = timeStringToMinutes(shortTimeInput.value) ?? 0;
+  const step = stepDirection < 0 ? -SHORT_TIME_STEP_MIN : SHORT_TIME_STEP_MIN;
+  const nextMinutes = snapMinutes(currentMinutes + step);
+  shortTimeInput.value = minutesToTimeString(nextMinutes);
+  shortTimeInteracted = true;
+}
+
+function getSelectedDeadline() {
+  if (timeInputMode === TimeInputMode.LONG) {
+    const pickedDate = taskDateInput.valueAsDate;
+    if (pickedDate) {
+      pickedDate.setHours(23, 59, 0, 0);
+      return pickedDate.getTime();
+    }
+    return Date.now();
+  }
+
+  ensureShortTimeValue();
+  const selectedMinutes =
+    timeStringToMinutes(shortTimeInput.value) ??
+    timeStringToMinutes(getDefaultShortTimeValue()) ??
+    0;
+  const today = new Date();
+  const hh = Math.floor(selectedMinutes / 60);
+  const mm = selectedMinutes % 60;
+  today.setHours(hh, mm, 0, 0);
+  return today.getTime();
+}
+
+function commitTaskCreation() {
+  if (creationState !== CreationState.INPUT_TIME) return;
+  creationState = CreationState.DONE;
+
+  const deadline = getSelectedDeadline();
+  const themeColor = taskColorInput.value || hslToHex(current_hue, 65, 55);
+  tasks.push(
+    normalizeTask({
+      id: Date.now(),
+      text: taskNameInput.value || "Untitled Task",
+      deadline: deadline,
+      target_time: deadline,
+      completed: false,
+      themeColor: themeColor,
+      hue: current_hue,
+      originMode: timeInputMode,
+      longTerm: timeInputMode === TimeInputMode.LONG,
+    }),
+  );
+
+  renderDashboard();
+  cancelCreationFlow();
+}
+
+function isLongTermOriginTask(task) {
+  return task.longTerm === true || task.originMode === TimeInputMode.LONG;
+}
+
+function runStartupExpirationCheck() {
+  if (startupExpirationScanned) return;
+  startupExpirationScanned = true;
+  const now = Date.now();
+
+  tasks.forEach((task) => {
+    if (task.completed || task.dead) return;
+    if (!isLongTermOriginTask(task)) return;
+    if (!task.el) {
+      createTaskElement(task);
+    }
+    const { startOfDay } = getTaskDateWindow(getTaskDeadline(task));
+    const reachedNextDay = now >= startOfDay + LONG_TERM_COLD_START_TRIGGER_MS;
+    if (reachedNextDay && !task.longDissolvePlayed) {
+      task.el.classList.add("long-term");
+      task.blobEl.style.opacity = "1";
+      task.textEl.style.opacity = "0";
+      playLongTermDissolve(task);
+    }
+  });
+
+  renderDashboard();
+}
+
+function beginStartupSequence() {
+  // Let first paint happen before non-critical transitions and scan.
+  requestAnimationFrame(() => {
+    document.body.classList.remove("app-preload");
+  });
+  const elapsedSinceBoot = performance.now() - startupBootTimestamp;
+  const checkDelay = Math.max(0, 1000 - elapsedSinceBoot);
+  setTimeout(runStartupExpirationCheck, checkDelay);
+}
+
+function formatFocusOffset(deltaMs) {
+  const absDelta = Math.abs(deltaMs);
+  const sign = deltaMs >= 0 ? "+" : "-";
+  if (isDayScaleOffset(deltaMs)) {
+    return `${sign}${Math.floor(absDelta / MS_PER_DAY)}d`;
+  }
+  return `${sign}${Math.floor(absDelta / MS_PER_HOUR)}h`;
+}
+
 function updateObjects() {
   const now = Date.now();
   const systemFocus = current_focus_time;
@@ -145,10 +554,19 @@ function updateObjects() {
 
     if (task.completed || task.dead) return;
 
-    const delta = getTaskDeadline(task) - systemFocus;
+    const taskDeadline = getTaskDeadline(task);
+    const delta = getVisualDelta(taskDeadline, systemFocus);
+    const isLongTermTask = isLongTermOriginTask(task);
+
+    if (isLongTermTask && updateLongTermTaskVisual(task, i, now, systemFocus)) {
+      return;
+    }
 
     // Death state machine
     if (delta < 0) {
+      if (!startupExpirationScanned && isLongTermTask) {
+        return;
+      }
       handleDeath(task, now);
       return;
     }
@@ -213,7 +631,14 @@ function createTaskElement(task) {
 
   el.appendChild(blob);
   el.appendChild(text);
-  universeShort.appendChild(el);
+  if (isLongTermOriginTask(task)) {
+    universeLong.appendChild(el);
+    el.classList.add("long-term");
+    text.style.opacity = "0";
+    text.textContent = "";
+  } else {
+    universeShort.appendChild(el);
+  }
 
   task.el = el;
   task.blobEl = blob;
@@ -241,8 +666,7 @@ function updateHUD() {
   if (Math.abs(delta) > 1000) {
     hud.classList.remove("show-clock");
     hud.classList.add("show-focus");
-    const h = Math.floor(delta / 3600000);
-    focusEl.textContent = `Focus: ${h >= 0 ? "+" : ""}${h}h`;
+    focusEl.textContent = `Focus: ${formatFocusOffset(delta)}`;
   } else {
     hud.classList.add("show-clock");
     hud.classList.remove("show-focus");
@@ -295,6 +719,10 @@ function animationLoop() {
     renderDashboard();
     lastDashboardRefresh = now;
   }
+  if (now - lastCountdownRefresh > 1000) {
+    refreshDashboardCountdowns();
+    lastCountdownRefresh = now;
+  }
 
   requestAnimationFrame(animationLoop);
 }
@@ -309,7 +737,34 @@ document.addEventListener(
 document.addEventListener("click", () => (last_interaction_time = Date.now()));
 document.addEventListener("wheel", (e) => {
   last_interaction_time = Date.now();
+  if (
+    creationState === CreationState.INPUT_TIME &&
+    timeInputMode === TimeInputMode.SHORT &&
+    !overlay.classList.contains("hidden")
+  ) {
+    e.preventDefault();
+    applyShortTimeStep(e.deltaY > 0 ? 1 : -1);
+    return;
+  }
   current_focus_time += getTimeStep(current_focus_time - Date.now(), e.deltaY);
+}, { passive: false });
+
+shortTimeInput.addEventListener("input", () => {
+  const parsed = timeStringToMinutes(shortTimeInput.value);
+  if (parsed === null) return;
+  shortTimeInput.value = minutesToTimeString(snapMinutes(parsed));
+  shortTimeInteracted = true;
+});
+
+shortTimeInput.addEventListener("change", () => {
+  const parsed = timeStringToMinutes(shortTimeInput.value);
+  if (parsed === null) return;
+  shortTimeInput.value = minutesToTimeString(snapMinutes(parsed));
+  shortTimeInteracted = true;
+});
+
+colorBlob.addEventListener("click", () => {
+  applyCreationHue(generateCreationHue());
 });
 
 // Tab State Machine
@@ -318,66 +773,34 @@ document.addEventListener("keydown", (e) => {
 
   if (e.key === "Escape") {
     e.preventDefault();
-    if (inputState > 0) {
-      inputState = 0;
-      overlay.classList.add("hidden");
+    if (creationState !== CreationState.IDLE) {
+      cancelCreationFlow();
       return;
     }
     dashboard.classList.toggle("open");
   } else if (e.key === "Tab") {
     e.preventDefault();
-    if (inputState === 0) {
-      inputState = 1;
-      overlay.classList.remove("hidden");
-      taskNameInput.focus();
-      current_hue = (current_hue + 137.5) % 360;
-      colorBlob.style.background = `hsl(${current_hue}, 40%, 50%)`;
-      taskNameInput.classList.remove("hidden");
-      shortTermInputs.classList.add("hidden");
-      longTermInputs.classList.add("hidden");
-    } else if (inputState === 1) {
-      inputState = 2;
-      taskNameInput.classList.add("hidden");
-      shortTermInputs.classList.remove("hidden");
-      document.getElementById("task-hh").focus();
-    } else if (inputState === 2) {
-      inputState = 3;
-      shortTermInputs.classList.add("hidden");
-      longTermInputs.classList.remove("hidden");
-      document.getElementById("task-date").focus();
+    if (creationState === CreationState.IDLE) {
+      enterInputNameState();
+    } else if (creationState === CreationState.INPUT_NAME) {
+      enterInputTimeState(TimeInputMode.SHORT);
+    } else if (
+      creationState === CreationState.INPUT_TIME &&
+      timeInputMode === TimeInputMode.SHORT &&
+      !shortTimeInteracted
+    ) {
+      enterInputTimeState(TimeInputMode.LONG);
     }
-  } else if (e.key === "Enter" && inputState > 0) {
-    // Save
-    let deadline = Date.now();
-    if (inputState === 2) {
-      const h = parseInt(document.getElementById("task-hh").value || 0);
-      const m = parseInt(document.getElementById("task-mm").value || 0);
-      deadline += h * 3600000 + m * 60000;
-    } else if (inputState === 3) {
-      const d = document.getElementById("task-date").valueAsDate;
-      const t = document.getElementById("task-time").value || "00:00";
-      if (d) {
-        const [hours, minutes] = t.split(":").map(Number);
-        d.setHours(hours, minutes);
-        deadline = d.getTime();
-      }
+  } else if (e.key === "Enter") {
+    if (creationState === CreationState.INPUT_NAME) {
+      e.preventDefault();
+      enterInputTimeState(TimeInputMode.SHORT);
+      return;
     }
-
-    const themeColor = document.getElementById("task-color").value || "#888888";
-
-    tasks.push(normalizeTask({
-      id: Date.now(),
-      text: taskNameInput.value || "Untitled Task",
-      deadline: deadline,
-      target_time: deadline,
-      completed: false,
-      themeColor: themeColor,
-      hue: current_hue,
-    }));
-
-    inputState = 0;
-    overlay.classList.add("hidden");
-    renderDashboard();
+    if (creationState === CreationState.INPUT_TIME) {
+      e.preventDefault();
+      commitTaskCreation();
+    }
   }
 });
 
@@ -393,14 +816,16 @@ function renderDashboard() {
     .forEach((task) => {
       if (task.completed || task.dead) return;
       const li = document.createElement("li");
+      li.dataset.runtimeId = ensureTaskIdentity(task);
 
       const delta = getTaskDeadline(task) - Date.now();
       const days = delta / (24 * 3600000);
-      const isLongTerm = days > 7;
-      
-      if (days < 1) li.className = "db-tier-1";
+      const isLongTerm = isLongTermOriginTask(task);
+
+      if (isLongTerm) li.className = "db-tier-3 db-long-term";
+      else if (days < 1) li.className = "db-tier-1";
       else if (days <= 7) li.className = "db-tier-2";
-      else li.className = "db-tier-3 db-long-term";
+      else li.className = "db-tier-3";
 
       if (task.themeColor) {
         li.style.borderLeftColor = task.themeColor;
@@ -413,15 +838,25 @@ function renderDashboard() {
       const timingWrap = document.createElement("span");
       timingWrap.className = "db-timing";
 
-      const remainingSpan = document.createElement("span");
-      remainingSpan.className = "db-remaining";
-      remainingSpan.textContent = formatRemaining(delta);
-      timingWrap.appendChild(remainingSpan);
-
       const deadlineSpan = document.createElement("span");
       deadlineSpan.className = "db-deadline";
-      deadlineSpan.textContent = formatDeadline(getTaskDeadline(task));
-      timingWrap.appendChild(deadlineSpan);
+      const deadlineTs = getTaskDeadline(task);
+      if (isLongTerm) {
+        deadlineSpan.textContent = formatDeadline(deadlineTs);
+        timingWrap.appendChild(deadlineSpan);
+      } else {
+        deadlineSpan.textContent = formatTimeHHmm(deadlineTs);
+        const targetLabel = deadlineSpan.textContent;
+        li.addEventListener("mouseenter", () => {
+          task.dashboardHover = true;
+          deadlineSpan.textContent = formatCountdown(getTaskDeadline(task) - Date.now());
+        });
+        li.addEventListener("mouseleave", () => {
+          task.dashboardHover = false;
+          deadlineSpan.textContent = targetLabel;
+        });
+        timingWrap.appendChild(deadlineSpan);
+      }
 
       li.appendChild(timingWrap);
 
@@ -443,6 +878,18 @@ function renderDashboard() {
     });
 }
 
+function refreshDashboardCountdowns() {
+  const now = Date.now();
+  tasks.forEach((task) => {
+    if (!task.dashboardHover || task.completed || task.dead) return;
+    const runtimeId = ensureTaskIdentity(task);
+    const target = dashboard.querySelector(`[data-runtime-id="${runtimeId}"] .db-deadline`);
+    if (!target) return;
+    target.textContent = formatCountdown(getTaskDeadline(task) - now);
+  });
+}
+
 // Init
 renderDashboard();
+beginStartupSequence();
 requestAnimationFrame(animationLoop);

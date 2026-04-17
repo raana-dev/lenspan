@@ -13,6 +13,21 @@ body {
   width: 100vw;
 }
 
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  background: #000;
+  opacity: 0;
+  pointer-events: none;
+  z-index: 999;
+  transition: opacity 760ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+body.app-preload::before {
+  opacity: 1;
+}
+
 #universe {
   position: absolute;
   top: 50%;
@@ -293,6 +308,7 @@ body {
   margin-bottom: 40px;
   filter: blur(10px);
   background: hsl(0, 40%, 50%);
+  cursor: pointer;
 }
 
 #input-container input {
@@ -313,3 +329,63 @@ body {
 }
 
 .task.long-term .task-blob { filter: blur(0px) !important; border-radius: 4px !important; transition: transform 0.5s cubic-bezier(0.4, 0, 0.2, 1), opacity 0.5s ease; }
+
+.task.long-dissolving .task-blob {
+  filter: blur(2px) !important;
+  overflow: visible;
+  will-change: transform, opacity;
+}
+
+.task.long-dissolving .task-blob::after {
+  content: "";
+  position: absolute;
+  inset: -6px;
+  border-radius: inherit;
+  background: inherit;
+  filter: blur(8px);
+  opacity: 0.25;
+  pointer-events: none;
+  will-change: transform, opacity;
+}
+
+.task.long-expired .task-blob {
+  filter: blur(2px) !important;
+  overflow: visible;
+  will-change: transform, opacity;
+  animation: long-expired-dissolve 10s cubic-bezier(0.4, 0, 0.2, 1) forwards;
+}
+
+.task.long-expired .task-blob::after {
+  content: "";
+  position: absolute;
+  inset: -6px;
+  border-radius: inherit;
+  background: inherit;
+  filter: blur(8px);
+  opacity: 0.35;
+  pointer-events: none;
+  will-change: transform, opacity;
+  animation: long-expired-haze 10s cubic-bezier(0.4, 0, 0.2, 1) forwards;
+}
+
+@keyframes long-expired-dissolve {
+  0% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.2);
+  }
+}
+
+@keyframes long-expired-haze {
+  0% {
+    opacity: 0.35;
+    transform: scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.24);
+  }
+}
