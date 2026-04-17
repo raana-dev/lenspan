@@ -107,6 +107,7 @@ const coldStartLongTermTaskIds = new Set();
 const hoveredDashboardTaskIds = new Set();
 const taskRuntimeIds = new WeakMap();
 let taskRuntimeCounter = 0;
+let cachedLayoutMetrics = null;
 
 // ==========================================
 // Math & Rendering
@@ -122,11 +123,25 @@ const PREVIEW_DISSOLVE_WINDOW_MS = 2000;
 const LONG_TERM_COLD_START_TRIGGER_MS = MS_PER_DAY;
 const LONG_TERM_MAX_SCALE = 1.1;
 const PREVIEW_MODE_EPSILON_MS = 1000;
+const SHORT_TERM_WINDOW_HOURS = 7 * 24;
+const SHORT_CORE_24H = 24;
+const SHORT_CORE_48H = 48;
+const MAX_LONG_TERM_DAYS = 3000;
+const DEFAULT_BLOB_SIZE_PX = 80;
+const CONFLICT_ANGLE_NUDGE_RAD = 2 * (Math.PI / 180);
 
 function getRadius(deltaMs) {
   if (deltaMs < 0) return 0;
   // Logarithmic mapping avoiding 0
   return Math.pow(deltaMs / 60000, 0.6) * 2;
+}
+
+function clamp(value, min, max) {
+  return Math.max(min, Math.min(max, value));
+}
+
+function lerp(from, to, t) {
+  return from + (to - from) * clamp(t, 0, 1);
 }
 
 function toNoonTimestamp(ts) {
@@ -223,53 +238,293 @@ function getLongTermDissolveProgress(task, taskDeadline, nowPreview, nowReal, pr
   return Math.max(0, Math.min(1, accelerated));
 }
 
-function updateLongTermTaskVisual(task, index, nowPreview, nowReal, previewMode) {
-  const taskDeadline = getTaskDeadline(task);
-  const { startOfDay, endOfDay } = getTaskDateWindow(taskDeadline);
-  const dayProgressRaw = (nowPreview - startOfDay) / (endOfDay - startOfDay);
-  const dayProgress = Math.max(0, Math.min(1, dayProgressRaw));
-  const dissolveProgress = getLongTermDissolveProgress(
-    task,
-    taskDeadline,
-    nowPreview,
-    nowReal,
-    previewMode,
+function normalizeAngle(angle) {
+  const tau = 2 * Math.PI;
+  let normalized = angle % tau;
+  if (normalized < 0) normalized += tau;
+  return normalized;
+}
+
+function hashStringToUnit(str) {
+  let hash = 2166136261;
+  for (let i = 0; i < str.length; i += 1) {
+    hash ^= str.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return ((hash >>> 0) % 1000) / 1000;
+}
+
+function getLayoutMetrics() {
+  const viewportRadius = Math.min(window.innerWidth, window.innerHeight) * 0.48;
+  const center80Radius = viewportRadius * 0.8;
+  const innerCoreRadius = center80Radius * 0.52;
+  const shortBoundaryRadius = viewportRadius * 0.9;
+  const longBoundaryRadius = shortBoundaryRadius;
+  const longApproachRadius = center80Radius + Math.max(24, viewportRadius * 0.05);
+  const longOuterRadius = viewportRadius;
+  return {
+    viewportRadius,
+    center80Radius,
+    innerCoreRadius,
+    shortBoundaryRadius,
+    longBoundaryRadius,
+    longApproachRadius,
+    longOuterRadius,
+  };
+}
+
+function refreshLayoutMetrics() {
+  cachedLayoutMetrics = getLayoutMetrics();
+}
+
+function isBlobLayerTask(task, daysLeft) {
+  return isLongTermOriginTask(task) || daysLeft > 7;
+}
+
+function buildTemporalModels(sourceTasks, nowContext) {
+  const allModels = [];
+
+  sourceTasks.forEach((task) => {
+    if (!task.el) createTaskElement(task);
+    if (task.completed || task.dead) return;
+
+    const deadline = getTaskDeadline(task);
+    const deltaMs = getVisualDelta(deadline, nowContext);
+    const hoursLeft = deltaMs / MS_PER_HOUR;
+    const daysLeft = deltaMs / MS_PER_DAY;
+    const runtimeId = ensureTaskIdentity(task);
+    const blobLayer = isBlobLayerTask(task, daysLeft);
+
+    allModels.push({
+      task,
+      runtimeId,
+      deadline,
+      deltaMs,
+      hoursLeft,
+      daysLeft,
+      blobLayer,
+      textLayer: !blobLayer,
+      angle: 0,
+      radius: 0,
+      x: 0,
+      y: 0,
+      scale: 1,
+    });
+  });
+
+  allModels.sort((a, b) => {
+    if (a.deadline !== b.deadline) return a.deadline - b.deadline;
+    return a.runtimeId.localeCompare(b.runtimeId);
+  });
+
+  return {
+    allModels,
+    blobModels: allModels.filter((m) => m.blobLayer),
+    textModels: allModels.filter((m) => m.textLayer),
+  };
+}
+
+function allocateSharedAngles(models) {
+  const count = models.length;
+  if (count === 0) return;
+  const step = (2 * Math.PI) / count;
+  const maxJitter = Math.min(0.24, step * 0.45);
+
+  models.forEach((model, index) => {
+    const unit = hashStringToUnit(model.runtimeId);
+    const jitter = (unit - 0.5) * maxJitter;
+    model.angle = normalizeAngle(-Math.PI / 2 + index * step + jitter);
+  });
+}
+
+function getShortTermRadius(hoursLeft, metrics) {
+  const clampedHours = clamp(hoursLeft, 0, SHORT_TERM_WINDOW_HOURS);
+  if (clampedHours <= SHORT_CORE_24H) {
+    const t = Math.sqrt(clampedHours / SHORT_CORE_24H);
+    return lerp(0, metrics.innerCoreRadius, t);
+  }
+  if (clampedHours <= SHORT_CORE_48H) {
+    const t = Math.sqrt((clampedHours - SHORT_CORE_24H) / SHORT_CORE_24H);
+    return lerp(metrics.innerCoreRadius, metrics.center80Radius, t);
+  }
+  const tailT = Math.sqrt(
+    (clampedHours - SHORT_CORE_48H) / (SHORT_TERM_WINDOW_HOURS - SHORT_CORE_48H),
   );
+  return lerp(metrics.center80Radius, metrics.shortBoundaryRadius, tailT);
+}
 
-  task.el.classList.add("long-term");
-  task.el.classList.remove("dissolving");
-  task.textEl.style.opacity = "0";
-  task.textEl.textContent = "";
-  task.textEl.style.pointerEvents = "none";
-  if (task.el.parentElement !== universeLong) {
-    universeLong.appendChild(task.el);
+function getLongTermBaseScale(daysLeft) {
+  const baseScale = 0.56;
+  if (daysLeft > 7) return baseScale;
+  const t = 1 - clamp(daysLeft, 0, 7) / 7;
+  return lerp(baseScale, LONG_TERM_MAX_SCALE, t);
+}
+
+function getLongTermRadius(daysLeft, metrics) {
+  const safeDays = Math.max(0, daysLeft);
+  if (safeDays <= 7) {
+    const t = 1 - safeDays / 7;
+    const smoothT = t * t * (3 - 2 * t);
+    return lerp(metrics.longBoundaryRadius, metrics.longApproachRadius, smoothT);
   }
+  const beyond = clamp(safeDays - 7, 0, MAX_LONG_TERM_DAYS - 7);
+  const den = Math.log(1 + (MAX_LONG_TERM_DAYS - 7));
+  const longT = den > 0 ? Math.log(1 + beyond) / den : 0;
+  return lerp(metrics.longBoundaryRadius, metrics.longOuterRadius, longT);
+}
 
-  const hueSeed =
-    typeof task.hue === "number" ? task.hue : ((index * 137.5) % 360 + 360) % 360;
-  const baseColor = task.themeColor || `hsla(${hueSeed}, 42%, 52%, 0.58)`;
-  task.blobEl.style.background = `radial-gradient(circle at 38% 35%, rgba(255,255,255,0.16) 0%, ${baseColor} 46%, rgba(0,0,0,0) 78%)`;
-  task.blobEl.style.filter = "blur(28px) saturate(0.72)";
-  task.blobEl.style.borderRadius = "50%";
+function getShortTermTextOpacity(hoursLeft) {
+  const h = Math.max(0, hoursLeft);
+  return clamp(0.2 + (1 - h / 48) * 0.75, 0.2, 0.95);
+}
 
-  const angle = index * 137.5 * (Math.PI / 180);
-  const farRadius = 280;
-  const nearRadius = 0;
-  const radius = farRadius - (farRadius - nearRadius) * dayProgress;
-  const x = Math.cos(angle) * radius;
-  const y = Math.sin(angle) * radius;
-  const baseScale = 0.25 + (LONG_TERM_MAX_SCALE - 0.25) * dayProgress;
-  task.el.style.transform = `translate(${x}px, ${y}px)`;
+function layoutTemporalModels(models, metrics) {
+  allocateSharedAngles(models.allModels);
 
-  if (dissolveProgress === null) {
-    task.el.classList.remove("long-dissolving");
-    task.blobEl.style.opacity = "0.6";
-    task.blobEl.style.transform = `scale(${baseScale})`;
-    return dissolveProgress;
-  }
+  models.textModels.forEach((model) => {
+    model.radius = getShortTermRadius(model.hoursLeft, metrics);
+    model.x = Math.cos(model.angle) * model.radius;
+    model.y = Math.sin(model.angle) * model.radius;
+  });
 
-  applyLongTermDissolveProgress(task, dissolveProgress, baseScale);
-  return dissolveProgress;
+  models.blobModels.forEach((model) => {
+    model.radius = getLongTermRadius(model.daysLeft, metrics);
+    model.scale = getLongTermBaseScale(model.daysLeft);
+    model.x = Math.cos(model.angle) * model.radius;
+    model.y = Math.sin(model.angle) * model.radius;
+  });
+}
+
+function getTextCollisionRadius(model) {
+  const text = model.task.text || "";
+  return clamp(18 + text.length * 3.2, 34, 120);
+}
+
+function getBlobCollisionRadius(model) {
+  return DEFAULT_BLOB_SIZE_PX * model.scale * 0.62 + 26;
+}
+
+function hasModelOverlap(blobModel, textModel) {
+  const dx = blobModel.x - textModel.x;
+  const dy = blobModel.y - textModel.y;
+  const collision = getBlobCollisionRadius(blobModel) + getTextCollisionRadius(textModel);
+  return dx * dx + dy * dy < collision * collision;
+}
+
+function resolveLayerConflicts(blobModels, textModels, metrics) {
+  if (blobModels.length === 0 || textModels.length === 0) return;
+
+  blobModels.forEach((blobModel) => {
+    const direction = hashStringToUnit(blobModel.runtimeId) >= 0.5 ? 1 : -1;
+    let iterations = 0;
+
+    while (iterations < 8) {
+      const overlapping = textModels.some((textModel) =>
+        hasModelOverlap(blobModel, textModel),
+      );
+      if (!overlapping) break;
+
+      blobModel.radius = Math.min(metrics.longOuterRadius, blobModel.radius + 12);
+      blobModel.angle = normalizeAngle(
+        blobModel.angle + direction * CONFLICT_ANGLE_NUDGE_RAD,
+      );
+      blobModel.x = Math.cos(blobModel.angle) * blobModel.radius;
+      blobModel.y = Math.sin(blobModel.angle) * blobModel.radius;
+      iterations += 1;
+    }
+  });
+}
+
+function renderBlobLayer(blobModels, nowContext, nowReal, previewMode) {
+  blobModels.forEach((model, index) => {
+    const task = model.task;
+    task.el.classList.add("long-term");
+    task.el.classList.remove("dissolving");
+    task.el.style.display = "";
+    task.el.style.filter = "";
+    task.el.style.opacity = "";
+
+    if (task.el.parentElement !== universeLong) {
+      universeLong.appendChild(task.el);
+    }
+
+    task.textEl.style.opacity = "0";
+    task.textEl.textContent = "";
+    task.textEl.style.pointerEvents = "none";
+
+    const hueSeed =
+      typeof task.hue === "number"
+        ? task.hue
+        : ((index * 137.5) % 360 + 360) % 360;
+    const baseColor = task.themeColor || `hsla(${hueSeed}, 42%, 52%, 0.58)`;
+    task.blobEl.style.background = `radial-gradient(circle at 38% 35%, rgba(255,255,255,0.16) 0%, ${baseColor} 46%, rgba(0,0,0,0) 78%)`;
+    task.blobEl.style.filter = "blur(28px) saturate(0.72)";
+    task.blobEl.style.borderRadius = "50%";
+    task.blobEl.style.pointerEvents = "none";
+
+    task.el.style.transform = `translate(${model.x.toFixed(2)}px, ${model.y.toFixed(2)}px)`;
+
+    const dissolveProgress = getLongTermDissolveProgress(
+      task,
+      model.deadline,
+      nowContext,
+      nowReal,
+      previewMode,
+    );
+
+    if (dissolveProgress === null) {
+      task.el.classList.remove("long-dissolving");
+      task.blobEl.style.opacity = "0.6";
+      task.blobEl.style.transform = `scale(${model.scale.toFixed(3)})`;
+      return;
+    }
+
+    applyLongTermDissolveProgress(task, dissolveProgress, model.scale);
+    if (!previewMode && dissolveProgress >= 1) {
+      task.dead = true;
+      task.el.style.display = "none";
+    }
+  });
+}
+
+function renderTextLayer(textModels, nowReal, previewMode) {
+  textModels.forEach((model) => {
+    const task = model.task;
+
+    if (task.el.parentElement !== universeShort) {
+      universeShort.appendChild(task.el);
+    }
+
+    task.el.classList.remove("long-term", "long-dissolving");
+    task.el.style.display = "";
+    task.el.style.filter = "";
+    task.el.style.opacity = "";
+    task.blobEl.style.opacity = "0";
+    task.blobEl.style.transform = "scale(1)";
+    task.textEl.style.pointerEvents = "";
+    task.textEl.textContent = task.text;
+
+    const layoutTransform = `translate(${model.x.toFixed(2)}px, ${model.y.toFixed(2)}px)`;
+    task.el.style.transform = layoutTransform;
+
+    if (model.deltaMs < 0) {
+      if (previewMode) {
+        const previewProgress = clamp(
+          -model.deltaMs / PREVIEW_DISSOLVE_WINDOW_MS,
+          0,
+          1,
+        );
+        renderPreviewExpiredShortTask(task, previewProgress, layoutTransform);
+      } else {
+        handleDeath(task, nowReal);
+      }
+      return;
+    }
+
+    const textOpacity = getShortTermTextOpacity(model.hoursLeft);
+    task.el.classList.remove("dissolving");
+    task.textEl.style.opacity = `${textOpacity}`;
+  });
 }
 
 function renderPreviewExpiredShortTask(task, previewProgress, layoutTransform) {
@@ -577,110 +832,15 @@ function formatFocusOffset(deltaMs) {
 
 function updateObjects() {
   const nowReal = Date.now();
-  const nowPreview = current_focus_time;
-  const previewMode = isPreviewMode(nowPreview, nowReal);
+  const nowContext = current_focus_time;
+  const previewMode = isPreviewMode(nowContext, nowReal);
+  const models = buildTemporalModels(tasks, nowContext);
+  const metrics = cachedLayoutMetrics || getLayoutMetrics();
 
-  tasks.forEach((task, i) => {
-    if (!task.el) {
-      createTaskElement(task);
-    }
-
-    if (task.completed || task.dead) return;
-    task.el.style.display = "";
-    task.el.classList.remove("dissolving", "long-dissolving");
-    task.el.style.filter = "";
-    task.el.style.opacity = "";
-
-    const taskDeadline = getTaskDeadline(task);
-    const delta = getVisualDelta(taskDeadline, nowPreview);
-    const isLongTermTask = isLongTermOriginTask(task);
-
-    if (isLongTermTask) {
-      const longProgress = updateLongTermTaskVisual(
-        task,
-        i,
-        nowPreview,
-        nowReal,
-        previewMode,
-      );
-      if (!previewMode && longProgress !== null && longProgress >= 1) {
-        task.dead = true;
-        if (task.el) {
-          task.el.style.display = "none";
-        }
-      }
-      return;
-    }
-
-    // Death state machine
-    if (delta < 0) {
-      if (!startupExpirationScanned && isLongTermTask) {
-        return;
-      }
-      if (previewMode) {
-        const shortPreviewProgress = Math.max(
-          0,
-          Math.min(1, -delta / PREVIEW_DISSOLVE_WINDOW_MS),
-        );
-        const previewRadius = getRadius(Math.max(0, delta + PREVIEW_DISSOLVE_WINDOW_MS));
-        const previewAngle = i * 137.5 * (Math.PI / 180);
-        const previewX = Math.cos(previewAngle) * previewRadius;
-        const previewY = Math.sin(previewAngle) * previewRadius;
-        const layoutTransform = `translate(${previewX}px, ${previewY}px)`;
-        renderPreviewExpiredShortTask(task, shortPreviewProgress, layoutTransform);
-      } else {
-        handleDeath(task, nowReal);
-      }
-      return;
-    }
-
-    const r = getRadius(delta);
-    const angle = i * 137.5 * (Math.PI / 180);
-
-    const x = Math.cos(angle) * r;
-    const y = Math.sin(angle) * r;
-
-    task.el.style.transform = `translate(${x}px, ${y}px)`;
-    delete task.el.dataset.previewBaseTransform;
-
-    // LOD computation
-    const daysLeft = delta / MS_24H;
-    if (daysLeft > 7) {
-      if (task.el.parentElement !== universeLong) {
-        universeLong.appendChild(task.el);
-      }
-      // Long-term independent render
-      // Pure color block, no text
-      task.blobEl.style.opacity = "1";
-      task.textEl.style.opacity = "0";
-      task.textEl.textContent = "";
-      task.el.classList.add("long-term");
-
-      // Scale proportional/inversely to distance
-      const baseScale = Math.max(0.1, 30 / daysLeft);
-      task.blobEl.style.transform = `scale(${baseScale})`;
-      if (task.themeColor) task.blobEl.style.background = task.themeColor;
-    } else {
-      if (task.el.parentElement !== universeShort) {
-        universeShort.appendChild(task.el);
-      }
-      task.el.classList.remove("long-term");
-      task.textEl.textContent = task.text;
-      task.blobEl.style.transform = "scale(1)";
-      if (task.themeColor) task.blobEl.style.background = task.themeColor;
-      else task.blobEl.style.background = `hsl(${task.hue}, 40%, 50%)`;
-
-      if (delta <= MS_24H) {
-        // Core Layer
-        task.blobEl.style.opacity = "0";
-        task.textEl.style.opacity = "1";
-      } else {
-        // Mid/Peripheral Layer
-        task.blobEl.style.opacity = "1";
-        task.textEl.style.opacity = "0";
-      }
-    }
-  });
+  layoutTemporalModels(models, metrics);
+  resolveLayerConflicts(models.blobModels, models.textModels, metrics);
+  renderBlobLayer(models.blobModels, nowContext, nowReal, previewMode);
+  renderTextLayer(models.textModels, nowReal, previewMode);
 }
 
 function clearPreviewOnlyVisualState() {
@@ -894,6 +1054,8 @@ menuBtn.addEventListener("click", () => {
   dashboard.classList.toggle("open");
 });
 
+window.addEventListener("resize", refreshLayoutMetrics, { passive: true });
+
 function renderDashboard() {
   const renderNow = getRenderNow(Date.now());
   dashboardList.innerHTML = "";
@@ -980,6 +1142,7 @@ function refreshDashboardCountdowns() {
 }
 
 // Init
+refreshLayoutMetrics();
 renderDashboard();
 beginStartupSequence();
 requestAnimationFrame(animationLoop);
