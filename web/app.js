@@ -8,6 +8,7 @@ const MockAPI = {
     this.tasks.push({
       id: 1,
       text: "Expiring soon",
+      deadline: now + 5000,
       target_time: now + 5000,
       completed: false,
       hue: 0,
@@ -15,6 +16,7 @@ const MockAPI = {
     this.tasks.push({
       id: 2,
       text: "End of day",
+      deadline: now + 23 * 3600000 + 59 * 60000,
       target_time: now + 23 * 3600000 + 59 * 60000,
       completed: false,
       hue: 137.5,
@@ -22,6 +24,7 @@ const MockAPI = {
     this.tasks.push({
       id: 3,
       text: "Long term task",
+      deadline: now + 48 * 3600000,
       target_time: now + 48 * 3600000,
       completed: false,
       hue: 275,
@@ -33,7 +36,23 @@ MockAPI.generateTests();
 // ==========================================
 // Chrono-Ripple Engine State & Constants
 // ==========================================
-let tasks = [...MockAPI.tasks];
+function normalizeTask(task) {
+  const resolvedDeadline =
+    typeof task.deadline === "number" ? task.deadline : task.target_time;
+  const safeDeadline =
+    typeof resolvedDeadline === "number" ? resolvedDeadline : Date.now();
+  return {
+    ...task,
+    deadline: safeDeadline,
+    target_time: safeDeadline,
+  };
+}
+
+function getTaskDeadline(task) {
+  return typeof task.deadline === "number" ? task.deadline : task.target_time;
+}
+
+let tasks = MockAPI.tasks.map(normalizeTask);
 let current_focus_time = Date.now();
 let last_interaction_time = Date.now();
 
@@ -47,6 +66,9 @@ const focusEl = hud.querySelector(".focus-delta");
 const menuBtn = document.getElementById("menu-btn");
 const dashboard = document.getElementById("dashboard");
 const dashboardList = document.getElementById("dashboard-list");
+const dashboardLongList = document.getElementById("dashboard-long-list");
+const universeShort = document.getElementById("universe-short");
+const universeLong = document.getElementById("universe-long");
 
 // Overlay Elements
 const overlay = document.getElementById("overlay");
@@ -58,6 +80,8 @@ const inputContainer = document.getElementById("input-container");
 
 // State
 let inputState = 0; // 0: hidden, 1: name, 2: short-term, 3: long-term
+let lastFrameTime = Date.now();
+let lastDashboardRefresh = 0;
 
 // ==========================================
 // Math & Rendering
@@ -71,6 +95,45 @@ function getRadius(deltaMs) {
   return Math.pow(deltaMs / 60000, 0.6) * 2;
 }
 
+// Pure segmented time-travel step function.
+function getTimeStep(currentDelta, wheelDirection) {
+  const deltaMs = Math.abs(currentDelta);
+  let stepMs = 0.5 * 3600000;
+  const hours = deltaMs / 3600000;
+
+  if (hours < 12) stepMs = 0.5 * 3600000;
+  else if (hours < 24) stepMs = 1 * 3600000;
+  else if (hours < 48) stepMs = 4 * 3600000;
+  else if (hours <= 7 * 24) stepMs = 24 * 3600000;
+  else stepMs = 48 * 3600000;
+
+  const direction = Math.sign(wheelDirection);
+  return direction === 0 ? 0 : direction * stepMs;
+}
+
+function formatRemaining(deltaMs) {
+  const safeDelta = Math.max(0, deltaMs);
+  if (safeDelta < MS_24H) {
+    const totalMinutes = Math.ceil(safeDelta / 60000);
+    const hh = Math.floor(totalMinutes / 60)
+      .toString()
+      .padStart(2, "0");
+    const mm = (totalMinutes % 60).toString().padStart(2, "0");
+    return `${hh}:${mm}`;
+  }
+
+  const days = Math.ceil(safeDelta / MS_PER_DAY);
+  return `${days}d`;
+}
+
+function formatDeadline(ts) {
+  const d = new Date(ts);
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd}`;
+}
+
 function updateObjects() {
   const now = Date.now();
   const systemFocus = current_focus_time;
@@ -82,7 +145,7 @@ function updateObjects() {
 
     if (task.completed || task.dead) return;
 
-    const delta = task.target_time - systemFocus;
+    const delta = getTaskDeadline(task) - systemFocus;
 
     // Death state machine
     if (delta < 0) {
@@ -101,6 +164,9 @@ function updateObjects() {
     // LOD computation
     const daysLeft = delta / MS_24H;
     if (daysLeft > 7) {
+      if (task.el.parentElement !== universeLong) {
+        universeLong.appendChild(task.el);
+      }
       // Long-term independent render
       // Pure color block, no text
       task.blobEl.style.opacity = "1";
@@ -112,6 +178,9 @@ function updateObjects() {
       task.blobEl.style.transform = `scale(${baseScale})`;
       if (task.themeColor) task.blobEl.style.background = task.themeColor;
     } else {
+      if (task.el.parentElement !== universeShort) {
+        universeShort.appendChild(task.el);
+      }
       task.el.classList.remove("long-term");
       task.blobEl.style.transform = "scale(1)";
       if (task.themeColor) task.blobEl.style.background = task.themeColor;
@@ -144,7 +213,7 @@ function createTaskElement(task) {
 
   el.appendChild(blob);
   el.appendChild(text);
-  universe.appendChild(el);
+  universeShort.appendChild(el);
 
   task.el = el;
   task.blobEl = blob;
@@ -153,11 +222,13 @@ function createTaskElement(task) {
 
 function handleDeath(task, nowMs) {
   task.dead = true;
-  task.el.classList.add("annihilating");
+  const baseTransform = task.el.style.transform || "translate(0px, 0px)";
+  task.el.classList.add("dissolving");
+  task.el.style.transform = `${baseTransform} scale(0.95) translateY(-5px)`;
 
   setTimeout(() => {
     task.el.remove();
-  }, 800); // 800ms elegant kill
+  }, 700);
 }
 
 function updateHUD() {
@@ -178,9 +249,36 @@ function updateHUD() {
   }
 }
 
-let snapBackTween = null;
+function updateAmbientMotion(nowMs) {
+  const t = nowMs / 1000;
+  const ux = Math.sin(t * 0.35) * 2;
+  const uy = Math.cos(t * 0.28) * 2;
+  universe.style.transform = `translate(${ux}px, ${uy}px)`;
+
+  const hudX = Math.cos(t * 0.45) * 1.4;
+  const hudY = Math.sin(t * 0.4) * 1.2;
+  hud.style.transform = `translateX(-50%) translate(${hudX}px, ${hudY}px)`;
+
+  const menuX = Math.sin(t * 0.6) * 1.2;
+  const menuY = Math.cos(t * 0.5) * 1.2;
+  menuBtn.style.transform = `translate(${menuX}px, ${menuY}px)`;
+
+  const dashY = Math.sin(t * 0.3) * 1.2;
+  dashboard.style.transform = `translateY(${dashY}px)`;
+
+  if (!overlay.classList.contains("hidden")) {
+    const blobScale = 1 + Math.sin(t * 1.5) * 0.08;
+    colorBlob.style.transform = `scale(${blobScale})`;
+  }
+}
+
 function animationLoop() {
   const now = Date.now();
+  const frameDelta = Math.max(0, now - lastFrameTime);
+  lastFrameTime = now;
+
+  // Keep focus time synchronized with real-world elapsed time.
+  current_focus_time += frameDelta;
 
   // Idle check for snapback
   if (now - last_interaction_time > 10000) {
@@ -191,6 +289,12 @@ function animationLoop() {
 
   updateObjects();
   updateHUD();
+  updateAmbientMotion(now);
+
+  if (now - lastDashboardRefresh > 1000) {
+    renderDashboard();
+    lastDashboardRefresh = now;
+  }
 
   requestAnimationFrame(animationLoop);
 }
@@ -205,22 +309,22 @@ document.addEventListener(
 document.addEventListener("click", () => (last_interaction_time = Date.now()));
 document.addEventListener("wheel", (e) => {
   last_interaction_time = Date.now();
-  const msDelta = Math.abs(current_focus_time - Date.now());
-  let stepMs = 0.5 * 3600000;
-  const hours = msDelta / 3600000;
-  if (hours < 12) stepMs = 0.5 * 3600000;
-  else if (hours < 24) stepMs = 1 * 3600000;
-  else if (hours < 48) stepMs = 4 * 3600000;
-  else if (hours <= 7 * 24) stepMs = 24 * 3600000;
-  else stepMs = 48 * 3600000;
-  current_focus_time += Math.sign(e.deltaY) * stepMs;
+  current_focus_time += getTimeStep(current_focus_time - Date.now(), e.deltaY);
 });
 
 // Tab State Machine
 document.addEventListener("keydown", (e) => {
   last_interaction_time = Date.now();
 
-  if (e.key === "Tab") {
+  if (e.key === "Escape") {
+    e.preventDefault();
+    if (inputState > 0) {
+      inputState = 0;
+      overlay.classList.add("hidden");
+      return;
+    }
+    dashboard.classList.toggle("open");
+  } else if (e.key === "Tab") {
     e.preventDefault();
     if (inputState === 0) {
       inputState = 1;
@@ -244,31 +348,32 @@ document.addEventListener("keydown", (e) => {
     }
   } else if (e.key === "Enter" && inputState > 0) {
     // Save
-    let target = Date.now();
+    let deadline = Date.now();
     if (inputState === 2) {
       const h = parseInt(document.getElementById("task-hh").value || 0);
       const m = parseInt(document.getElementById("task-mm").value || 0);
-      target += h * 3600000 + m * 60000;
+      deadline += h * 3600000 + m * 60000;
     } else if (inputState === 3) {
       const d = document.getElementById("task-date").valueAsDate;
       const t = document.getElementById("task-time").value || "00:00";
       if (d) {
         const [hours, minutes] = t.split(":").map(Number);
         d.setHours(hours, minutes);
-        target = d.getTime();
+        deadline = d.getTime();
       }
     }
 
     const themeColor = document.getElementById("task-color").value || "#888888";
 
-    tasks.push({
+    tasks.push(normalizeTask({
       id: Date.now(),
       text: taskNameInput.value || "Untitled Task",
-      target_time: target,
+      deadline: deadline,
+      target_time: deadline,
       completed: false,
       themeColor: themeColor,
       hue: current_hue,
-    });
+    }));
 
     inputState = 0;
     overlay.classList.add("hidden");
@@ -282,19 +387,20 @@ menuBtn.addEventListener("click", () => {
 
 function renderDashboard() {
   dashboardList.innerHTML = "";
-  tasks
-    .sort((a, b) => a.target_time - b.target_time)
+  dashboardLongList.innerHTML = "";
+  [...tasks]
+    .sort((a, b) => getTaskDeadline(a) - getTaskDeadline(b))
     .forEach((task) => {
       if (task.completed || task.dead) return;
       const li = document.createElement("li");
 
-      const delta = task.target_time - Date.now();
+      const delta = getTaskDeadline(task) - Date.now();
       const days = delta / (24 * 3600000);
+      const isLongTerm = days > 7;
       
-      if (days <= 1) li.className = "db-tier-1";
-      else if (days <= 3) li.className = "db-tier-2";
-      else if (days <= 7) li.className = "db-tier-3";
-      else li.className = "db-long-term";
+      if (days < 1) li.className = "db-tier-1";
+      else if (days <= 7) li.className = "db-tier-2";
+      else li.className = "db-tier-3 db-long-term";
 
       if (task.themeColor) {
         li.style.borderLeftColor = task.themeColor;
@@ -304,11 +410,20 @@ function renderDashboard() {
       textSpan.textContent = task.text;
       li.appendChild(textSpan);
 
-      const dateSpan = document.createElement("span");
-      dateSpan.className = "db-date-hover";
-      const d = new Date(task.target_time);
-      dateSpan.textContent = d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
-      li.appendChild(dateSpan);
+      const timingWrap = document.createElement("span");
+      timingWrap.className = "db-timing";
+
+      const remainingSpan = document.createElement("span");
+      remainingSpan.className = "db-remaining";
+      remainingSpan.textContent = formatRemaining(delta);
+      timingWrap.appendChild(remainingSpan);
+
+      const deadlineSpan = document.createElement("span");
+      deadlineSpan.className = "db-deadline";
+      deadlineSpan.textContent = formatDeadline(getTaskDeadline(task));
+      timingWrap.appendChild(deadlineSpan);
+
+      li.appendChild(timingWrap);
 
       const btn = document.createElement("button");
       btn.innerHTML = "&times;";
@@ -320,7 +435,11 @@ function renderDashboard() {
       };
 
       li.appendChild(btn);
-      dashboardList.appendChild(li);
+      if (isLongTerm) {
+        dashboardLongList.appendChild(li);
+      } else {
+        dashboardList.appendChild(li);
+      }
     });
 }
 
