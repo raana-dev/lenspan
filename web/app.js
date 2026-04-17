@@ -102,6 +102,11 @@ let lastDashboardRefresh = 0;
 let lastCountdownRefresh = 0;
 let startupExpirationScanned = false;
 let startupBootTimestamp = performance.now();
+const appStartRealTime = Date.now();
+const coldStartLongTermTaskIds = new Set();
+const hoveredDashboardTaskIds = new Set();
+const taskRuntimeIds = new WeakMap();
+let taskRuntimeCounter = 0;
 
 // ==========================================
 // Math & Rendering
@@ -113,8 +118,10 @@ const MS_24H = MS_PER_DAY;
 const DAY_SCALE_SWITCH_MS = 48 * MS_PER_HOUR;
 const STEP_10D_MS = 10 * MS_PER_DAY;
 const LONG_TERM_DISSOLVE_WINDOW_MS = 30000;
+const PREVIEW_DISSOLVE_WINDOW_MS = 2000;
 const LONG_TERM_COLD_START_TRIGGER_MS = MS_PER_DAY;
 const LONG_TERM_MAX_SCALE = 1.1;
+const PREVIEW_MODE_EPSILON_MS = 1000;
 
 function getRadius(deltaMs) {
   if (deltaMs < 0) return 0;
@@ -160,38 +167,77 @@ function formatCountdown(deltaMs) {
   return `${pad2(hh)}:${pad2(mm)}:${pad2(ss)}`;
 }
 
-function applyLongTermDissolveProgress(task, progress) {
+function applyLongTermDissolveProgress(task, progress, baseScale) {
   const clamped = Math.max(0, Math.min(1, progress));
-  const scale = LONG_TERM_MAX_SCALE + 0.2 * clamped;
+  const scale = baseScale * (1 + 0.2 * clamped);
   task.el.classList.add("long-dissolving");
-  task.blobEl.style.opacity = `${1 - clamped}`;
+  task.blobEl.style.opacity = `${0.6 * (1 - clamped)}`;
   task.blobEl.style.transform = `scale(${scale})`;
   if (task.el.parentElement !== universeLong) {
     universeLong.appendChild(task.el);
   }
 }
 
-function playLongTermDissolve(task) {
-  if (task.longDissolveStarted) return;
-  task.longDissolveStarted = true;
-  task.longDissolveStartAt = Date.now();
-}
-
 function ensureTaskIdentity(task) {
-  if (!task.__runtimeId) {
-    task.__runtimeId = String(task.id ?? `${Date.now()}-${Math.random()}`);
+  if (!taskRuntimeIds.has(task)) {
+    taskRuntimeCounter += 1;
+    taskRuntimeIds.set(task, `task-${taskRuntimeCounter}`);
   }
-  return task.__runtimeId;
+  return taskRuntimeIds.get(task);
 }
 
-function updateLongTermTaskVisual(task, index, nowMs, systemFocus) {
+function isPreviewMode(nowPreview, nowReal) {
+  return Math.abs(nowPreview - nowReal) > PREVIEW_MODE_EPSILON_MS;
+}
+
+function getRenderNow(nowReal = Date.now()) {
+  return isPreviewMode(current_focus_time, nowReal) ? current_focus_time : nowReal;
+}
+
+function getLongTermDissolveProgress(task, taskDeadline, nowPreview, nowReal, previewMode) {
+  const { startOfDay, dissolveStart, dissolveEnd } = getTaskDateWindow(taskDeadline);
+  const runtimeId = ensureTaskIdentity(task);
+
+  if (!previewMode) {
+    // Cold-start rule: if app started after the dissolve window day rollover,
+    // play the full real-time dissolve once from app launch.
+    if (coldStartLongTermTaskIds.has(runtimeId)) {
+      const coldProgress =
+        (nowReal - appStartRealTime) / LONG_TERM_DISSOLVE_WINDOW_MS;
+      if (coldProgress >= 1) {
+        coldStartLongTermTaskIds.delete(runtimeId);
+      }
+      return Math.max(0, Math.min(1, coldProgress));
+    }
+    if (nowReal < dissolveStart) return null;
+    if (nowReal >= dissolveEnd) return 1;
+    const progress = (nowReal - dissolveStart) / LONG_TERM_DISSOLVE_WINDOW_MS;
+    return Math.max(0, Math.min(1, progress));
+  }
+
+  if (nowPreview < dissolveStart) return null;
+  const realProgress =
+    (nowPreview - dissolveStart) / LONG_TERM_DISSOLVE_WINDOW_MS;
+  const accelerated =
+    realProgress * (LONG_TERM_DISSOLVE_WINDOW_MS / PREVIEW_DISSOLVE_WINDOW_MS);
+  return Math.max(0, Math.min(1, accelerated));
+}
+
+function updateLongTermTaskVisual(task, index, nowPreview, nowReal, previewMode) {
   const taskDeadline = getTaskDeadline(task);
-  const { startOfDay, endOfDay, dissolveStart, dissolveEnd } =
-    getTaskDateWindow(taskDeadline);
-  const dayProgressRaw = (systemFocus - startOfDay) / (endOfDay - startOfDay);
+  const { startOfDay, endOfDay } = getTaskDateWindow(taskDeadline);
+  const dayProgressRaw = (nowPreview - startOfDay) / (endOfDay - startOfDay);
   const dayProgress = Math.max(0, Math.min(1, dayProgressRaw));
+  const dissolveProgress = getLongTermDissolveProgress(
+    task,
+    taskDeadline,
+    nowPreview,
+    nowReal,
+    previewMode,
+  );
 
   task.el.classList.add("long-term");
+  task.el.classList.remove("dissolving");
   task.textEl.style.opacity = "0";
   task.textEl.textContent = "";
   task.textEl.style.pointerEvents = "none";
@@ -201,45 +247,37 @@ function updateLongTermTaskVisual(task, index, nowMs, systemFocus) {
 
   const hueSeed =
     typeof task.hue === "number" ? task.hue : ((index * 137.5) % 360 + 360) % 360;
-  const baseColor = task.themeColor || `hsl(${hueSeed}, 40%, 50%)`;
-  task.blobEl.style.background = baseColor;
-  task.blobEl.style.opacity = "1";
+  const baseColor = task.themeColor || `hsla(${hueSeed}, 42%, 52%, 0.58)`;
+  task.blobEl.style.background = `radial-gradient(circle at 38% 35%, rgba(255,255,255,0.16) 0%, ${baseColor} 46%, rgba(0,0,0,0) 78%)`;
+  task.blobEl.style.filter = "blur(28px) saturate(0.72)";
+  task.blobEl.style.borderRadius = "50%";
 
-  if (
-    !task.longDissolvePlayed &&
-    nowMs >= startOfDay + LONG_TERM_COLD_START_TRIGGER_MS &&
-    systemFocus >= dissolveEnd
-  ) {
-    playLongTermDissolve(task);
-  } else if (!task.longDissolvePlayed && systemFocus >= dissolveStart && systemFocus < dissolveEnd) {
-    playLongTermDissolve(task);
-  }
-
-  if (task.longDissolveStarted) {
-    const liveProgress = (nowMs - task.longDissolveStartAt) / LONG_TERM_DISSOLVE_WINDOW_MS;
-    if (liveProgress >= 1) {
-      task.dead = true;
-      task.longDissolvePlayed = true;
-      if (task.el) {
-        task.el.remove();
-      }
-      return true;
-    }
-    applyLongTermDissolveProgress(task, liveProgress);
-    return true;
-  }
-
-  task.el.classList.remove("long-dissolving");
   const angle = index * 137.5 * (Math.PI / 180);
   const farRadius = 280;
   const nearRadius = 0;
   const radius = farRadius - (farRadius - nearRadius) * dayProgress;
   const x = Math.cos(angle) * radius;
   const y = Math.sin(angle) * radius;
-  const scale = 0.25 + (LONG_TERM_MAX_SCALE - 0.25) * dayProgress;
+  const baseScale = 0.25 + (LONG_TERM_MAX_SCALE - 0.25) * dayProgress;
   task.el.style.transform = `translate(${x}px, ${y}px)`;
-  task.blobEl.style.transform = `scale(${scale})`;
-  return true;
+
+  if (dissolveProgress === null) {
+    task.el.classList.remove("long-dissolving");
+    task.blobEl.style.opacity = "0.6";
+    task.blobEl.style.transform = `scale(${baseScale})`;
+    return dissolveProgress;
+  }
+
+  applyLongTermDissolveProgress(task, dissolveProgress, baseScale);
+  return dissolveProgress;
+}
+
+function renderPreviewExpiredShortTask(task, previewProgress, layoutTransform) {
+  const clamped = Math.max(0, Math.min(1, previewProgress));
+  task.el.classList.add("dissolving");
+  task.el.style.opacity = `${1 - clamped}`;
+  task.el.style.filter = `blur(${(2 * clamped).toFixed(2)}px)`;
+  task.el.style.transform = `${layoutTransform} scale(${(1 - 0.05 * clamped).toFixed(3)}) translateY(${(-5 * clamped).toFixed(2)}px)`;
 }
 
 function isDayScaleOffset(deltaMs) {
@@ -508,17 +546,11 @@ function runStartupExpirationCheck() {
   tasks.forEach((task) => {
     if (task.completed || task.dead) return;
     if (!isLongTermOriginTask(task)) return;
-    if (!task.el) {
-      createTaskElement(task);
-    }
-    const { startOfDay } = getTaskDateWindow(getTaskDeadline(task));
+    const taskDeadline = getTaskDeadline(task);
+    const { startOfDay } = getTaskDateWindow(taskDeadline);
     const reachedNextDay = now >= startOfDay + LONG_TERM_COLD_START_TRIGGER_MS;
-    if (reachedNextDay && !task.longDissolvePlayed) {
-      task.el.classList.add("long-term");
-      task.blobEl.style.opacity = "1";
-      task.textEl.style.opacity = "0";
-      playLongTermDissolve(task);
-    }
+    if (!reachedNextDay) return;
+    coldStartLongTermTaskIds.add(ensureTaskIdentity(task));
   });
 
   renderDashboard();
@@ -544,8 +576,9 @@ function formatFocusOffset(deltaMs) {
 }
 
 function updateObjects() {
-  const now = Date.now();
-  const systemFocus = current_focus_time;
+  const nowReal = Date.now();
+  const nowPreview = current_focus_time;
+  const previewMode = isPreviewMode(nowPreview, nowReal);
 
   tasks.forEach((task, i) => {
     if (!task.el) {
@@ -553,12 +586,29 @@ function updateObjects() {
     }
 
     if (task.completed || task.dead) return;
+    task.el.style.display = "";
+    task.el.classList.remove("dissolving", "long-dissolving");
+    task.el.style.filter = "";
+    task.el.style.opacity = "";
 
     const taskDeadline = getTaskDeadline(task);
-    const delta = getVisualDelta(taskDeadline, systemFocus);
+    const delta = getVisualDelta(taskDeadline, nowPreview);
     const isLongTermTask = isLongTermOriginTask(task);
 
-    if (isLongTermTask && updateLongTermTaskVisual(task, i, now, systemFocus)) {
+    if (isLongTermTask) {
+      const longProgress = updateLongTermTaskVisual(
+        task,
+        i,
+        nowPreview,
+        nowReal,
+        previewMode,
+      );
+      if (!previewMode && longProgress !== null && longProgress >= 1) {
+        task.dead = true;
+        if (task.el) {
+          task.el.style.display = "none";
+        }
+      }
       return;
     }
 
@@ -567,7 +617,20 @@ function updateObjects() {
       if (!startupExpirationScanned && isLongTermTask) {
         return;
       }
-      handleDeath(task, now);
+      if (previewMode) {
+        const shortPreviewProgress = Math.max(
+          0,
+          Math.min(1, -delta / PREVIEW_DISSOLVE_WINDOW_MS),
+        );
+        const previewRadius = getRadius(Math.max(0, delta + PREVIEW_DISSOLVE_WINDOW_MS));
+        const previewAngle = i * 137.5 * (Math.PI / 180);
+        const previewX = Math.cos(previewAngle) * previewRadius;
+        const previewY = Math.sin(previewAngle) * previewRadius;
+        const layoutTransform = `translate(${previewX}px, ${previewY}px)`;
+        renderPreviewExpiredShortTask(task, shortPreviewProgress, layoutTransform);
+      } else {
+        handleDeath(task, nowReal);
+      }
       return;
     }
 
@@ -578,6 +641,7 @@ function updateObjects() {
     const y = Math.sin(angle) * r;
 
     task.el.style.transform = `translate(${x}px, ${y}px)`;
+    delete task.el.dataset.previewBaseTransform;
 
     // LOD computation
     const daysLeft = delta / MS_24H;
@@ -589,6 +653,7 @@ function updateObjects() {
       // Pure color block, no text
       task.blobEl.style.opacity = "1";
       task.textEl.style.opacity = "0";
+      task.textEl.textContent = "";
       task.el.classList.add("long-term");
 
       // Scale proportional/inversely to distance
@@ -600,6 +665,7 @@ function updateObjects() {
         universeShort.appendChild(task.el);
       }
       task.el.classList.remove("long-term");
+      task.textEl.textContent = task.text;
       task.blobEl.style.transform = "scale(1)";
       if (task.themeColor) task.blobEl.style.background = task.themeColor;
       else task.blobEl.style.background = `hsl(${task.hue}, 40%, 50%)`;
@@ -617,6 +683,16 @@ function updateObjects() {
   });
 }
 
+function clearPreviewOnlyVisualState() {
+  tasks.forEach((task) => {
+    if (!task.el) return;
+    task.el.classList.remove("dissolving", "long-dissolving");
+    task.el.style.filter = "";
+    task.el.style.opacity = "";
+    delete task.el.dataset.previewBaseTransform;
+  });
+}
+
 function createTaskElement(task) {
   const el = document.createElement("div");
   el.className = "task";
@@ -624,6 +700,8 @@ function createTaskElement(task) {
   const blob = document.createElement("div");
   blob.className = "task-blob";
   blob.style.background = `hsl(${task.hue}, 40%, 50%)`;
+  blob.style.filter = "";
+  blob.style.borderRadius = "";
 
   const text = document.createElement("div");
   text.className = "task-text";
@@ -646,6 +724,7 @@ function createTaskElement(task) {
 }
 
 function handleDeath(task, nowMs) {
+  if (task.dead) return;
   task.dead = true;
   const baseTransform = task.el.style.transform || "translate(0px, 0px)";
   task.el.classList.add("dissolving");
@@ -702,13 +781,16 @@ function animationLoop() {
   lastFrameTime = now;
 
   // Keep focus time synchronized with real-world elapsed time.
-  current_focus_time += frameDelta;
+  if (isPreviewMode(current_focus_time, now)) {
+    // Preserve preview offset: now_preview = now_real + offset
+    current_focus_time += frameDelta;
+  } else {
+    current_focus_time = now;
+  }
 
   // Idle check for snapback
-  if (now - last_interaction_time > 10000) {
-    if (Math.abs(current_focus_time - now) > 1000) {
-      current_focus_time += (now - current_focus_time) * 0.05;
-    }
+  if (now - last_interaction_time > 10000 && isPreviewMode(current_focus_time, now)) {
+    current_focus_time += (now - current_focus_time) * 0.05;
   }
 
   updateObjects();
@@ -747,6 +829,10 @@ document.addEventListener("wheel", (e) => {
     return;
   }
   current_focus_time += getTimeStep(current_focus_time - Date.now(), e.deltaY);
+  if (Math.abs(current_focus_time - Date.now()) <= PREVIEW_MODE_EPSILON_MS) {
+    current_focus_time = Date.now();
+    clearPreviewOnlyVisualState();
+  }
 }, { passive: false });
 
 shortTimeInput.addEventListener("input", () => {
@@ -809,6 +895,7 @@ menuBtn.addEventListener("click", () => {
 });
 
 function renderDashboard() {
+  const renderNow = getRenderNow(Date.now());
   dashboardList.innerHTML = "";
   dashboardLongList.innerHTML = "";
   [...tasks]
@@ -818,7 +905,7 @@ function renderDashboard() {
       const li = document.createElement("li");
       li.dataset.runtimeId = ensureTaskIdentity(task);
 
-      const delta = getTaskDeadline(task) - Date.now();
+      const delta = getTaskDeadline(task) - renderNow;
       const days = delta / (24 * 3600000);
       const isLongTerm = isLongTermOriginTask(task);
 
@@ -848,11 +935,11 @@ function renderDashboard() {
         deadlineSpan.textContent = formatTimeHHmm(deadlineTs);
         const targetLabel = deadlineSpan.textContent;
         li.addEventListener("mouseenter", () => {
-          task.dashboardHover = true;
-          deadlineSpan.textContent = formatCountdown(getTaskDeadline(task) - Date.now());
+          hoveredDashboardTaskIds.add(ensureTaskIdentity(task));
+          deadlineSpan.textContent = formatCountdown(getTaskDeadline(task) - getRenderNow(Date.now()));
         });
         li.addEventListener("mouseleave", () => {
-          task.dashboardHover = false;
+          hoveredDashboardTaskIds.delete(ensureTaskIdentity(task));
           deadlineSpan.textContent = targetLabel;
         });
         timingWrap.appendChild(deadlineSpan);
@@ -879,13 +966,16 @@ function renderDashboard() {
 }
 
 function refreshDashboardCountdowns() {
-  const now = Date.now();
-  tasks.forEach((task) => {
-    if (!task.dashboardHover || task.completed || task.dead) return;
-    const runtimeId = ensureTaskIdentity(task);
+  const renderNow = getRenderNow(Date.now());
+  hoveredDashboardTaskIds.forEach((runtimeId) => {
+    const task = tasks.find((t) => ensureTaskIdentity(t) === runtimeId);
+    if (!task || task.completed || task.dead) {
+      hoveredDashboardTaskIds.delete(runtimeId);
+      return;
+    }
     const target = dashboard.querySelector(`[data-runtime-id="${runtimeId}"] .db-deadline`);
     if (!target) return;
-    target.textContent = formatCountdown(getTaskDeadline(task) - now);
+    target.textContent = formatCountdown(getTaskDeadline(task) - renderNow);
   });
 }
 

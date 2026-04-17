@@ -328,7 +328,7 @@ body.app-preload::before {
   display: none !important;
 }
 
-.task.long-term .task-blob { filter: blur(0px) !important; border-radius: 4px !important; transition: transform 0.5s cubic-bezier(0.4, 0, 0.2, 1), opacity 0.5s ease; }
+.task.long-term .task-blob { filter: blur(28px) saturate(0.72) !important; border-radius: 50% !important; opacity: 0.6; transition: transform 0.5s cubic-bezier(0.4, 0, 0.2, 1), opacity 0.5s ease; }
 
 .task.long-dissolving .task-blob {
   filter: blur(2px) !important;
