@@ -21,8 +21,10 @@
     </div>
 
     <div id="hud" class="show-clock">
-      <span class="clock"></span>
-      <span class="focus-delta"></span>
+      <div class="hud-track">
+        <span class="focus-delta"></span>
+        <span class="clock"></span>
+      </div>
     </div>
 
     <div id="overlay" class="hidden">
@@ -34,7 +36,12 @@
           placeholder="Capture a node in time..."
           autocomplete="off"
         />
-        <input type="color" id="task-color" value="#888888" title="Theme Color" />
+        <input
+          type="color"
+          id="task-color"
+          value="#888888"
+          title="Theme Color"
+        />
         <div id="short-term-inputs" class="hidden">
           <input
             type="time"

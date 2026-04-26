@@ -106,6 +106,7 @@ const appStartRealTime = Date.now();
 const coldStartLongTermTaskIds = new Set();
 const hoveredDashboardTaskIds = new Set();
 const taskRuntimeIds = new WeakMap();
+const taskOrbitAngles = new WeakMap();
 let taskRuntimeCounter = 0;
 let cachedLayoutMetrics = null;
 
@@ -117,7 +118,6 @@ const MS_PER_HOUR = 60 * 60 * 1000;
 const SHORT_TIME_STEP_MIN = 30;
 const MS_24H = MS_PER_DAY;
 const DAY_SCALE_SWITCH_MS = 48 * MS_PER_HOUR;
-const STEP_10D_MS = 10 * MS_PER_DAY;
 const LONG_TERM_DISSOLVE_WINDOW_MS = 30000;
 const PREVIEW_DISSOLVE_WINDOW_MS = 2000;
 const LONG_TERM_COLD_START_TRIGGER_MS = MS_PER_DAY;
@@ -127,8 +127,21 @@ const SHORT_TERM_WINDOW_HOURS = 7 * 24;
 const SHORT_CORE_24H = 24;
 const SHORT_CORE_48H = 48;
 const MAX_LONG_TERM_DAYS = 3000;
-const DEFAULT_BLOB_SIZE_PX = 80;
-const CONFLICT_ANGLE_NUDGE_RAD = 2 * (Math.PI / 180);
+const GOLDEN_ANGLE_RAD = Math.PI * (3 - Math.sqrt(5));
+const EN_MONTH_ABBR = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+];
 
 function getRadius(deltaMs) {
   if (deltaMs < 0) return 0;
@@ -201,16 +214,39 @@ function ensureTaskIdentity(task) {
   return taskRuntimeIds.get(task);
 }
 
+function ensureTaskOrbitAngle(task, runtimeId = ensureTaskIdentity(task)) {
+  if (taskOrbitAngles.has(task)) {
+    return taskOrbitAngles.get(task);
+  }
+
+  const sequenceRaw = Number.parseInt(runtimeId.replace("task-", ""), 10);
+  const orbitSeed = Number.isFinite(sequenceRaw)
+    ? Math.max(0, sequenceRaw - 1)
+    : hashStringToUnit(runtimeId) * 1000;
+  const angle = normalizeAngle(-Math.PI / 2 + orbitSeed * GOLDEN_ANGLE_RAD);
+  taskOrbitAngles.set(task, angle);
+  return angle;
+}
+
 function isPreviewMode(nowPreview, nowReal) {
   return Math.abs(nowPreview - nowReal) > PREVIEW_MODE_EPSILON_MS;
 }
 
 function getRenderNow(nowReal = Date.now()) {
-  return isPreviewMode(current_focus_time, nowReal) ? current_focus_time : nowReal;
+  return isPreviewMode(current_focus_time, nowReal)
+    ? current_focus_time
+    : nowReal;
 }
 
-function getLongTermDissolveProgress(task, taskDeadline, nowPreview, nowReal, previewMode) {
-  const { startOfDay, dissolveStart, dissolveEnd } = getTaskDateWindow(taskDeadline);
+function getLongTermDissolveProgress(
+  task,
+  taskDeadline,
+  nowPreview,
+  nowReal,
+  previewMode,
+) {
+  const { startOfDay, dissolveStart, dissolveEnd } =
+    getTaskDateWindow(taskDeadline);
   const runtimeId = ensureTaskIdentity(task);
 
   if (!previewMode) {
@@ -260,7 +296,8 @@ function getLayoutMetrics() {
   const innerCoreRadius = center80Radius * 0.52;
   const shortBoundaryRadius = viewportRadius * 0.9;
   const longBoundaryRadius = shortBoundaryRadius;
-  const longApproachRadius = center80Radius + Math.max(24, viewportRadius * 0.05);
+  const longApproachRadius =
+    center80Radius + Math.max(24, viewportRadius * 0.05);
   const longOuterRadius = viewportRadius;
   return {
     viewportRadius,
@@ -293,6 +330,7 @@ function buildTemporalModels(sourceTasks, nowContext) {
     const hoursLeft = deltaMs / MS_PER_HOUR;
     const daysLeft = deltaMs / MS_PER_DAY;
     const runtimeId = ensureTaskIdentity(task);
+    const orbitAngle = ensureTaskOrbitAngle(task, runtimeId);
     const blobLayer = isBlobLayerTask(task, daysLeft);
 
     allModels.push({
@@ -304,7 +342,7 @@ function buildTemporalModels(sourceTasks, nowContext) {
       daysLeft,
       blobLayer,
       textLayer: !blobLayer,
-      angle: 0,
+      angle: orbitAngle,
       radius: 0,
       x: 0,
       y: 0,
@@ -325,15 +363,8 @@ function buildTemporalModels(sourceTasks, nowContext) {
 }
 
 function allocateSharedAngles(models) {
-  const count = models.length;
-  if (count === 0) return;
-  const step = (2 * Math.PI) / count;
-  const maxJitter = Math.min(0.24, step * 0.45);
-
-  models.forEach((model, index) => {
-    const unit = hashStringToUnit(model.runtimeId);
-    const jitter = (unit - 0.5) * maxJitter;
-    model.angle = normalizeAngle(-Math.PI / 2 + index * step + jitter);
+  models.forEach((model) => {
+    model.angle = ensureTaskOrbitAngle(model.task, model.runtimeId);
   });
 }
 
@@ -348,7 +379,8 @@ function getShortTermRadius(hoursLeft, metrics) {
     return lerp(metrics.innerCoreRadius, metrics.center80Radius, t);
   }
   const tailT = Math.sqrt(
-    (clampedHours - SHORT_CORE_48H) / (SHORT_TERM_WINDOW_HOURS - SHORT_CORE_48H),
+    (clampedHours - SHORT_CORE_48H) /
+      (SHORT_TERM_WINDOW_HOURS - SHORT_CORE_48H),
   );
   return lerp(metrics.center80Radius, metrics.shortBoundaryRadius, tailT);
 }
@@ -365,7 +397,11 @@ function getLongTermRadius(daysLeft, metrics) {
   if (safeDays <= 7) {
     const t = 1 - safeDays / 7;
     const smoothT = t * t * (3 - 2 * t);
-    return lerp(metrics.longBoundaryRadius, metrics.longApproachRadius, smoothT);
+    return lerp(
+      metrics.longBoundaryRadius,
+      metrics.longApproachRadius,
+      smoothT,
+    );
   }
   const beyond = clamp(safeDays - 7, 0, MAX_LONG_TERM_DAYS - 7);
   const den = Math.log(1 + (MAX_LONG_TERM_DAYS - 7));
@@ -395,46 +431,6 @@ function layoutTemporalModels(models, metrics) {
   });
 }
 
-function getTextCollisionRadius(model) {
-  const text = model.task.text || "";
-  return clamp(18 + text.length * 3.2, 34, 120);
-}
-
-function getBlobCollisionRadius(model) {
-  return DEFAULT_BLOB_SIZE_PX * model.scale * 0.62 + 26;
-}
-
-function hasModelOverlap(blobModel, textModel) {
-  const dx = blobModel.x - textModel.x;
-  const dy = blobModel.y - textModel.y;
-  const collision = getBlobCollisionRadius(blobModel) + getTextCollisionRadius(textModel);
-  return dx * dx + dy * dy < collision * collision;
-}
-
-function resolveLayerConflicts(blobModels, textModels, metrics) {
-  if (blobModels.length === 0 || textModels.length === 0) return;
-
-  blobModels.forEach((blobModel) => {
-    const direction = hashStringToUnit(blobModel.runtimeId) >= 0.5 ? 1 : -1;
-    let iterations = 0;
-
-    while (iterations < 8) {
-      const overlapping = textModels.some((textModel) =>
-        hasModelOverlap(blobModel, textModel),
-      );
-      if (!overlapping) break;
-
-      blobModel.radius = Math.min(metrics.longOuterRadius, blobModel.radius + 12);
-      blobModel.angle = normalizeAngle(
-        blobModel.angle + direction * CONFLICT_ANGLE_NUDGE_RAD,
-      );
-      blobModel.x = Math.cos(blobModel.angle) * blobModel.radius;
-      blobModel.y = Math.sin(blobModel.angle) * blobModel.radius;
-      iterations += 1;
-    }
-  });
-}
-
 function renderBlobLayer(blobModels, nowContext, nowReal, previewMode) {
   blobModels.forEach((model, index) => {
     const task = model.task;
@@ -455,7 +451,7 @@ function renderBlobLayer(blobModels, nowContext, nowReal, previewMode) {
     const hueSeed =
       typeof task.hue === "number"
         ? task.hue
-        : ((index * 137.5) % 360 + 360) % 360;
+        : (((index * 137.5) % 360) + 360) % 360;
     const baseColor = task.themeColor || `hsla(${hueSeed}, 42%, 52%, 0.58)`;
     task.blobEl.style.background = `radial-gradient(circle at 38% 35%, rgba(255,255,255,0.16) 0%, ${baseColor} 46%, rgba(0,0,0,0) 78%)`;
     task.blobEl.style.filter = "blur(28px) saturate(0.72)";
@@ -550,18 +546,45 @@ function getVisualDelta(taskDeadline, systemFocus) {
 // Pure segmented time-travel step function.
 function getTimeStep(currentDelta, wheelDirection) {
   const deltaMs = Math.abs(currentDelta);
-  let stepMs = 0.5 * 3600000;
-  const hours = deltaMs / 3600000;
+  const halfHourMs = 0.5 * 3600000;
+  const quantizedDeltaMs = Math.round(deltaMs / halfHourMs) * halfHourMs;
 
-  if (hours < 12) stepMs = 0.5 * 3600000;
-  else if (hours < 24) stepMs = 1 * 3600000;
-  else if (hours < 48) stepMs = 4 * 3600000;
-  else if (hours <= 7 * 24) stepMs = 24 * 3600000;
-  else if (deltaMs > STEP_10D_MS) stepMs = 24 * 3600000;
-  else stepMs = 48 * 3600000;
+  let stepMs = halfHourMs;
+  let lowerBandFloorMs = 0;
+  let lowerBandStepMs = halfHourMs;
+  const hours = quantizedDeltaMs / 3600000;
+
+  if (hours < 12) {
+    stepMs = 0.5 * 3600000;
+  } else if (hours < 24) {
+    stepMs = 1 * 3600000;
+    lowerBandFloorMs = 12 * 3600000;
+    lowerBandStepMs = 0.5 * 3600000;
+  } else if (hours < 48) {
+    stepMs = 2 * 3600000;
+    lowerBandFloorMs = 24 * 3600000;
+    lowerBandStepMs = 1 * 3600000;
+  } else {
+    stepMs = 24 * 3600000;
+    lowerBandFloorMs = 48 * 3600000;
+    lowerBandStepMs = 2 * 3600000;
+  }
 
   const direction = Math.sign(wheelDirection);
-  return direction === 0 ? 0 : direction * stepMs;
+  if (direction === 0) return 0;
+
+  const movingTowardZero =
+    currentDelta !== 0 && direction !== Math.sign(currentDelta);
+
+  if (
+    movingTowardZero &&
+    lowerBandFloorMs > 0 &&
+    quantizedDeltaMs - stepMs < lowerBandFloorMs
+  ) {
+    stepMs = lowerBandStepMs;
+  }
+
+  return direction * stepMs;
 }
 
 function formatRemaining(deltaMs) {
@@ -824,10 +847,50 @@ function beginStartupSequence() {
 function formatFocusOffset(deltaMs) {
   const absDelta = Math.abs(deltaMs);
   const sign = deltaMs >= 0 ? "+" : "-";
+
   if (isDayScaleOffset(deltaMs)) {
     return `${sign}${Math.floor(absDelta / MS_PER_DAY)}d`;
   }
-  return `${sign}${Math.floor(absDelta / MS_PER_HOUR)}h`;
+
+  if (absDelta < MS_PER_HOUR) {
+    const minutes = Math.max(1, Math.round(absDelta / 60000));
+    return `${sign}${minutes}m`;
+  }
+
+  const halfHourSteps = Math.round((absDelta / MS_PER_HOUR) * 2) / 2;
+  const hourLabel = Number.isInteger(halfHourSteps)
+    ? String(halfHourSteps)
+    : halfHourSteps.toFixed(1).replace(/\.0$/, "");
+  return `${sign}${hourLabel}h`;
+}
+
+function getDayDistance(previewTs, realTs) {
+  const previewDay = getStartOfDay(previewTs);
+  const realDay = getStartOfDay(realTs);
+  return Math.round((previewDay - realDay) / MS_PER_DAY);
+}
+
+function formatHudDateLabel(previewTs, realTs) {
+  const previewDate = new Date(previewTs);
+  const realDate = new Date(realTs);
+  const month = EN_MONTH_ABBR[previewDate.getMonth()];
+  const day = previewDate.getDate();
+  if (previewDate.getFullYear() !== realDate.getFullYear()) {
+    return `${month} ${day}, ${previewDate.getFullYear()}`;
+  }
+  return `${month} ${day}`;
+}
+
+function formatHudTravelTime(previewTs, realTs) {
+  const dayDistance = Math.abs(getDayDistance(previewTs, realTs));
+  if (dayDistance > 1) {
+    return formatHudDateLabel(previewTs, realTs);
+  }
+
+  const d = new Date(previewTs);
+  return [d.getHours(), d.getMinutes(), d.getSeconds()]
+    .map((v) => v.toString().padStart(2, "0"))
+    .join(":");
 }
 
 function updateObjects() {
@@ -838,7 +901,6 @@ function updateObjects() {
   const metrics = cachedLayoutMetrics || getLayoutMetrics();
 
   layoutTemporalModels(models, metrics);
-  resolveLayerConflicts(models.blobModels, models.textModels, metrics);
   renderBlobLayer(models.blobModels, nowContext, nowReal, previewMode);
   renderTextLayer(models.textModels, nowReal, previewMode);
 }
@@ -896,19 +958,23 @@ function handleDeath(task, nowMs) {
 }
 
 function updateHUD() {
-  const now = new Date();
-  clockEl.textContent = [now.getHours(), now.getMinutes(), now.getSeconds()]
-    .map((v) => v.toString().padStart(2, "0"))
-    .join(":");
+  const nowReal = Date.now();
+  const delta = current_focus_time - nowReal;
+  const previewMode = isPreviewMode(current_focus_time, nowReal);
 
-  const delta = current_focus_time - Date.now();
-  if (Math.abs(delta) > 1000) {
+  if (previewMode) {
+    clockEl.textContent = formatHudTravelTime(current_focus_time, nowReal);
     hud.classList.remove("show-clock");
     hud.classList.add("show-focus");
-    focusEl.textContent = `Focus: ${formatFocusOffset(delta)}`;
+    focusEl.textContent = formatFocusOffset(delta);
   } else {
+    const now = new Date(nowReal);
+    clockEl.textContent = [now.getHours(), now.getMinutes(), now.getSeconds()]
+      .map((v) => v.toString().padStart(2, "0"))
+      .join(":");
     hud.classList.add("show-clock");
     hud.classList.remove("show-focus");
+    focusEl.textContent = "";
   }
 }
 
@@ -949,7 +1015,10 @@ function animationLoop() {
   }
 
   // Idle check for snapback
-  if (now - last_interaction_time > 10000 && isPreviewMode(current_focus_time, now)) {
+  if (
+    now - last_interaction_time > 10000 &&
+    isPreviewMode(current_focus_time, now)
+  ) {
     current_focus_time += (now - current_focus_time) * 0.05;
   }
 
@@ -977,23 +1046,30 @@ document.addEventListener(
   () => (last_interaction_time = Date.now()),
 );
 document.addEventListener("click", () => (last_interaction_time = Date.now()));
-document.addEventListener("wheel", (e) => {
-  last_interaction_time = Date.now();
-  if (
-    creationState === CreationState.INPUT_TIME &&
-    timeInputMode === TimeInputMode.SHORT &&
-    !overlay.classList.contains("hidden")
-  ) {
-    e.preventDefault();
-    applyShortTimeStep(e.deltaY > 0 ? 1 : -1);
-    return;
-  }
-  current_focus_time += getTimeStep(current_focus_time - Date.now(), e.deltaY);
-  if (Math.abs(current_focus_time - Date.now()) <= PREVIEW_MODE_EPSILON_MS) {
-    current_focus_time = Date.now();
-    clearPreviewOnlyVisualState();
-  }
-}, { passive: false });
+document.addEventListener(
+  "wheel",
+  (e) => {
+    last_interaction_time = Date.now();
+    if (
+      creationState === CreationState.INPUT_TIME &&
+      timeInputMode === TimeInputMode.SHORT &&
+      !overlay.classList.contains("hidden")
+    ) {
+      e.preventDefault();
+      applyShortTimeStep(e.deltaY > 0 ? 1 : -1);
+      return;
+    }
+    current_focus_time += getTimeStep(
+      current_focus_time - Date.now(),
+      e.deltaY,
+    );
+    if (Math.abs(current_focus_time - Date.now()) <= PREVIEW_MODE_EPSILON_MS) {
+      current_focus_time = Date.now();
+      clearPreviewOnlyVisualState();
+    }
+  },
+  { passive: false },
+);
 
 shortTimeInput.addEventListener("input", () => {
   const parsed = timeStringToMinutes(shortTimeInput.value);
@@ -1098,7 +1174,9 @@ function renderDashboard() {
         const targetLabel = deadlineSpan.textContent;
         li.addEventListener("mouseenter", () => {
           hoveredDashboardTaskIds.add(ensureTaskIdentity(task));
-          deadlineSpan.textContent = formatCountdown(getTaskDeadline(task) - getRenderNow(Date.now()));
+          deadlineSpan.textContent = formatCountdown(
+            getTaskDeadline(task) - getRenderNow(Date.now()),
+          );
         });
         li.addEventListener("mouseleave", () => {
           hoveredDashboardTaskIds.delete(ensureTaskIdentity(task));
@@ -1135,7 +1213,9 @@ function refreshDashboardCountdowns() {
       hoveredDashboardTaskIds.delete(runtimeId);
       return;
     }
-    const target = dashboard.querySelector(`[data-runtime-id="${runtimeId}"] .db-deadline`);
+    const target = dashboard.querySelector(
+      `[data-runtime-id="${runtimeId}"] .db-deadline`,
+    );
     if (!target) return;
     target.textContent = formatCountdown(getTaskDeadline(task) - renderNow);
   });
