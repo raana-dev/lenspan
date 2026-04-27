@@ -120,6 +120,9 @@ const MS_24H = MS_PER_DAY;
 const DAY_SCALE_SWITCH_MS = 48 * MS_PER_HOUR;
 const LONG_TERM_DISSOLVE_WINDOW_MS = 30000;
 const PREVIEW_DISSOLVE_WINDOW_MS = 2000;
+const SHORT_TERM_PRE_EXPIRY_WINDOW_MS = 5 * 60 * 1000;
+const SHORT_TERM_DISSOLVE_DURATION_MS = 5600;
+const SHORT_TERM_PREVIEW_DISSOLVE_WINDOW_MS = 5600;
 const LONG_TERM_COLD_START_TRIGGER_MS = MS_PER_DAY;
 const LONG_TERM_MAX_SCALE = 1.1;
 const PREVIEW_MODE_EPSILON_MS = 1000;
@@ -414,6 +417,53 @@ function getShortTermTextOpacity(hoursLeft) {
   return clamp(0.2 + (1 - h / 48) * 0.75, 0.2, 0.95);
 }
 
+function getShortTermPreExpiryProgress(deltaMs) {
+  if (deltaMs <= 0 || deltaMs > SHORT_TERM_PRE_EXPIRY_WINDOW_MS) return null;
+  const linear = 1 - deltaMs / SHORT_TERM_PRE_EXPIRY_WINDOW_MS;
+  return clamp(linear, 0, 1);
+}
+
+function getTaskExpiryAccent(task, alpha = 0.78) {
+  if (task.themeColor) return task.themeColor;
+  const hueSeed = typeof task.hue === "number" ? task.hue : 14;
+  const normalizedHue = ((hueSeed % 360) + 360) % 360;
+  return `hsla(${normalizedHue}, 84%, 62%, ${alpha})`;
+}
+
+function renderPreExpiryShortTask(
+  task,
+  preExpiryProgress,
+  layoutTransform,
+  deltaMs,
+) {
+  const eased =
+    preExpiryProgress * preExpiryProgress * (3 - 2 * preExpiryProgress);
+  const alertColor = getTaskExpiryAccent(task, 0.62);
+  task.el.classList.add("pre-expiring");
+  task.el.style.setProperty("--expiry-burst-color", alertColor);
+  task.el.style.setProperty(
+    "--pre-expiry-blob-opacity",
+    `${(0.22 + eased * 0.5).toFixed(3)}`,
+  );
+  task.el.style.setProperty(
+    "--pre-expiry-blur",
+    `${(32 - eased * 16).toFixed(2)}px`,
+  );
+  task.el.style.setProperty(
+    "--pre-expiry-scale",
+    `${(1 + eased * 0.22).toFixed(3)}`,
+  );
+  task.el.style.setProperty(
+    "--pre-expiry-text-scale",
+    `${(1.02 + eased * 0.12).toFixed(3)}`,
+  );
+  task.textEl.textContent = `${task.text} | ${formatCountdown(deltaMs)}`;
+
+  const urgencyScale = 1 + eased * 0.035;
+  task.el.style.transform = `${layoutTransform} scale(${urgencyScale.toFixed(3)})`;
+  task.textEl.style.opacity = `${clamp(0.68 + eased * 0.32, 0, 1).toFixed(3)}`;
+}
+
 function layoutTemporalModels(models, metrics) {
   allocateSharedAngles(models.allModels);
 
@@ -491,14 +541,29 @@ function renderTextLayer(textModels, nowReal, previewMode) {
       universeShort.appendChild(task.el);
     }
 
-    task.el.classList.remove("long-term", "long-dissolving");
+    task.el.classList.remove(
+      "long-term",
+      "long-dissolving",
+      "dissolving",
+      "pre-expiring",
+      "preview-dissolving",
+    );
     task.el.style.display = "";
     task.el.style.filter = "";
     task.el.style.opacity = "";
+    task.el.style.removeProperty("--pre-expiry-blob-opacity");
+    task.el.style.removeProperty("--pre-expiry-blur");
+    task.el.style.removeProperty("--pre-expiry-scale");
+    task.el.style.removeProperty("--pre-expiry-text-scale");
+    task.el.style.removeProperty("--preview-expiry-progress");
+    task.el.style.removeProperty("--expiry-burst-color");
+    task.el.style.removeProperty("--expiry-duration");
     task.blobEl.style.opacity = "0";
     task.blobEl.style.transform = "scale(1)";
+    task.blobEl.style.filter = "";
     task.textEl.style.pointerEvents = "";
     task.textEl.textContent = task.text;
+    task.textEl.style.transform = "";
 
     const layoutTransform = `translate(${model.x.toFixed(2)}px, ${model.y.toFixed(2)}px)`;
     task.el.style.transform = layoutTransform;
@@ -506,29 +571,47 @@ function renderTextLayer(textModels, nowReal, previewMode) {
     if (model.deltaMs < 0) {
       if (previewMode) {
         const previewProgress = clamp(
-          -model.deltaMs / PREVIEW_DISSOLVE_WINDOW_MS,
+          -model.deltaMs / SHORT_TERM_PREVIEW_DISSOLVE_WINDOW_MS,
           0,
           1,
         );
         renderPreviewExpiredShortTask(task, previewProgress, layoutTransform);
       } else {
-        handleDeath(task, nowReal);
+        handleDeath(task);
       }
       return;
     }
 
+    const preExpiryProgress = getShortTermPreExpiryProgress(model.deltaMs);
+    if (preExpiryProgress !== null) {
+      renderPreExpiryShortTask(
+        task,
+        preExpiryProgress,
+        layoutTransform,
+        model.deltaMs,
+      );
+      return;
+    }
+
     const textOpacity = getShortTermTextOpacity(model.hoursLeft);
-    task.el.classList.remove("dissolving");
     task.textEl.style.opacity = `${textOpacity}`;
   });
 }
 
 function renderPreviewExpiredShortTask(task, previewProgress, layoutTransform) {
   const clamped = Math.max(0, Math.min(1, previewProgress));
-  task.el.classList.add("dissolving");
-  task.el.style.opacity = `${1 - clamped}`;
-  task.el.style.filter = `blur(${(2 * clamped).toFixed(2)}px)`;
-  task.el.style.transform = `${layoutTransform} scale(${(1 - 0.05 * clamped).toFixed(3)}) translateY(${(-5 * clamped).toFixed(2)}px)`;
+  const easedOut = 1 - Math.pow(1 - clamped, 2.1);
+  const opacity = 1 - easedOut;
+
+  task.el.classList.add("preview-dissolving");
+  task.el.style.opacity = `${opacity.toFixed(3)}`;
+  task.el.style.filter = `blur(${(0.8 + 6.4 * clamped).toFixed(2)}px)`;
+  task.el.style.transform = `${layoutTransform} scale(${(1 + 0.24 * easedOut).toFixed(3)}) translateY(${(-18 * easedOut).toFixed(2)}px)`;
+  task.textEl.style.opacity = `${(1 - clamp(clamped * 1.35, 0, 1)).toFixed(3)}`;
+  task.textEl.style.transform = `scale(${(1 + 0.16 * easedOut).toFixed(3)})`;
+  task.blobEl.style.opacity = `${(0.3 + (1 - clamped) * 0.48).toFixed(3)}`;
+  task.blobEl.style.filter = `blur(${(14 + 34 * clamped).toFixed(2)}px) saturate(${(1.28 + 0.35 * (1 - clamped)).toFixed(2)})`;
+  task.blobEl.style.transform = `scale(${(1 + 0.72 * easedOut).toFixed(3)})`;
 }
 
 function isDayScaleOffset(deltaMs) {
@@ -907,10 +990,22 @@ function updateObjects() {
 
 function clearPreviewOnlyVisualState() {
   tasks.forEach((task) => {
-    if (!task.el) return;
-    task.el.classList.remove("dissolving", "long-dissolving");
+    if (!task.el || task.dead) return;
+    task.el.classList.remove(
+      "dissolving",
+      "long-dissolving",
+      "pre-expiring",
+      "preview-dissolving",
+    );
     task.el.style.filter = "";
     task.el.style.opacity = "";
+    task.el.style.removeProperty("--pre-expiry-blob-opacity");
+    task.el.style.removeProperty("--pre-expiry-blur");
+    task.el.style.removeProperty("--pre-expiry-scale");
+    task.el.style.removeProperty("--pre-expiry-text-scale");
+    task.el.style.removeProperty("--preview-expiry-progress");
+    task.el.style.removeProperty("--expiry-burst-color");
+    task.el.style.removeProperty("--expiry-duration");
     delete task.el.dataset.previewBaseTransform;
   });
 }
@@ -945,16 +1040,22 @@ function createTaskElement(task) {
   task.textEl = text;
 }
 
-function handleDeath(task, nowMs) {
+function handleDeath(task) {
   if (task.dead) return;
   task.dead = true;
+  const duration = SHORT_TERM_DISSOLVE_DURATION_MS;
   const baseTransform = task.el.style.transform || "translate(0px, 0px)";
+  task.el.classList.remove("pre-expiring", "preview-dissolving");
   task.el.classList.add("dissolving");
-  task.el.style.transform = `${baseTransform} scale(0.95) translateY(-5px)`;
+  task.el.style.setProperty("--expiry-duration", `${duration}ms`);
+  task.blobEl.style.opacity = "0.82";
+  task.blobEl.style.filter = "blur(10px) saturate(1.34)";
+  task.blobEl.style.transform = "scale(1.08)";
+  task.el.style.transform = `${baseTransform} scale(1.26) translateY(-30px)`;
 
   setTimeout(() => {
     task.el.remove();
-  }, 700);
+  }, duration);
 }
 
 function updateHUD() {
@@ -1166,21 +1267,41 @@ function renderDashboard() {
       const deadlineSpan = document.createElement("span");
       deadlineSpan.className = "db-deadline";
       const deadlineTs = getTaskDeadline(task);
+      const isImminent =
+        !isLongTerm && delta > 0 && delta <= SHORT_TERM_PRE_EXPIRY_WINDOW_MS;
       if (isLongTerm) {
         deadlineSpan.textContent = formatDeadline(deadlineTs);
         timingWrap.appendChild(deadlineSpan);
       } else {
-        deadlineSpan.textContent = formatTimeHHmm(deadlineTs);
+        if (isImminent) {
+          li.classList.add("db-imminent");
+          deadlineSpan.dataset.mode = "countdown";
+          deadlineSpan.textContent = formatCountdown(
+            getTaskDeadline(task) - getRenderNow(Date.now()),
+          );
+        } else {
+          deadlineSpan.dataset.mode = "time";
+          deadlineSpan.textContent = formatTimeHHmm(deadlineTs);
+        }
         const targetLabel = deadlineSpan.textContent;
         li.addEventListener("mouseenter", () => {
           hoveredDashboardTaskIds.add(ensureTaskIdentity(task));
+          deadlineSpan.dataset.mode = "countdown";
           deadlineSpan.textContent = formatCountdown(
             getTaskDeadline(task) - getRenderNow(Date.now()),
           );
         });
         li.addEventListener("mouseleave", () => {
           hoveredDashboardTaskIds.delete(ensureTaskIdentity(task));
-          deadlineSpan.textContent = targetLabel;
+          if (isImminent) {
+            deadlineSpan.dataset.mode = "countdown";
+            deadlineSpan.textContent = formatCountdown(
+              getTaskDeadline(task) - getRenderNow(Date.now()),
+            );
+          } else {
+            deadlineSpan.dataset.mode = "time";
+            deadlineSpan.textContent = targetLabel;
+          }
         });
         timingWrap.appendChild(deadlineSpan);
       }
@@ -1192,7 +1313,7 @@ function renderDashboard() {
       btn.className = "dashboard-btn-kill";
       btn.onclick = () => {
         task.completed = true;
-        handleDeath(task, Date.now());
+        handleDeath(task);
         renderDashboard();
       };
 
@@ -1207,6 +1328,18 @@ function renderDashboard() {
 
 function refreshDashboardCountdowns() {
   const renderNow = getRenderNow(Date.now());
+
+  dashboard
+    .querySelectorAll('.db-deadline[data-mode="countdown"]')
+    .forEach((target) => {
+      const holder = target.closest("li[data-runtime-id]");
+      if (!holder) return;
+      const runtimeId = holder.dataset.runtimeId;
+      const task = tasks.find((t) => ensureTaskIdentity(t) === runtimeId);
+      if (!task || task.completed || task.dead) return;
+      target.textContent = formatCountdown(getTaskDeadline(task) - renderNow);
+    });
+
   hoveredDashboardTaskIds.forEach((runtimeId) => {
     const task = tasks.find((t) => ensureTaskIdentity(t) === runtimeId);
     if (!task || task.completed || task.dead) {
